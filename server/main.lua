@@ -545,6 +545,7 @@ local function resetStore(storeId)
     if cfg.staffDoorId and GetResourceState('gem_accesscontrol') == 'started' then
         pcall(function() exports.gem_accesscontrol:SetDoorLocked(cfg.staffDoorId, true) end)
     end
+    TriggerEvent('gem_robbery:storeReopened', storeId)
 end
 
 -- =============================================================================
@@ -899,6 +900,7 @@ CreateThread(function()
                         syncStore(storeId)
                         TriggerClientEvent('gem_robbery:syncBars', -1, storeId, {})
                         TriggerClientEvent('gem_robbery:storeClosed', -1, storeId)
+                        TriggerEvent('gem_robbery:storeClosed', storeId, st.reopenAt, lockDur)
                         if cfg.staffDoorId and GetResourceState('gem_accesscontrol') == 'started' then
                             pcall(function() exports.gem_accesscontrol:SetDoorLocked(cfg.staffDoorId, true) end)
                         end
@@ -1355,6 +1357,7 @@ RegisterNetEvent('gem_robbery:startRobbery', function(storeId, reason, enteredFr
             end
         end
         changed = true
+        TriggerEvent('gem_robbery:robberyStarted', storeId, cleanReason, src)
     elseif cleanReason == 'weapon' or cleanReason == 'register' then
         -- Gun drawn or till cracked inside after stealth rear_entry -> alert clerk & shoppers into holdup!
         if st.clerkState == 'idle' then
@@ -1835,4 +1838,65 @@ CreateThread(function()
             notifyPlayer(src, 'Could not add Zip Ties (is ewe-inventory ready?).', 'error')
         end
     end)
+end)
+
+-- =============================================================================
+-- PUBLIC SERVER EXPORTS (FOR SHOP / FRAMEWORK INTEGRATION, e.g. ewe-shops)
+-- =============================================================================
+exports('IsStoreClosed', function(storeId)
+    local st = storesState[storeId]
+    if not st then return false, nil end
+    return st.closed == true, st.reopenAt
+end)
+
+exports('IsStoreRobberyActive', function(storeId)
+    local st = storesState[storeId]
+    return (st and st.active == true and st.closed ~= true) or false
+end)
+
+exports('GetStoreState', function(storeId)
+    local st = storesState[storeId]
+    if not st then return nil end
+    return {
+        active          = st.active == true,
+        closed          = st.closed == true,
+        startReason     = st.startReason,
+        alarmDisabled   = st.alarmDisabled == true,
+        alarmTriggered  = st.alarmTriggered == true,
+        safeState       = st.safeState,
+        clerkState      = st.clerkState,
+        reopenAt        = st.reopenAt,
+        reopenRemaining = st.reopenRemaining or 0,
+        occupantsCount  = st.occupantsCount or 0,
+    }
+end)
+
+exports('GetStoreClerkNetId', function(storeId)
+    local npcs = storeNpcs[storeId]
+    if not npcs or not isNetEntityAlive(npcs.clerkNet) then return nil end
+    return npcs.clerkNet
+end)
+
+exports('GetAllStores', function()
+    local out = {}
+    for id, cfg in pairs(Config.Stores) do
+        local st = storesState[id]
+        out[id] = {
+            id          = id,
+            label       = cfg.label,
+            center      = cfg.center,
+            clerkPos    = cfg.clerkPos,
+            staffDoorId = cfg.staffDoorId,
+            active      = (st and st.active == true and st.closed ~= true) or false,
+            closed      = (st and st.closed == true) or false,
+            reopenAt    = st and st.reopenAt or nil,
+        }
+    end
+    return out
+end)
+
+exports('ResetStore', function(storeId)
+    if not Config.Stores[storeId] then return false end
+    resetStore(storeId)
+    return true
 end)

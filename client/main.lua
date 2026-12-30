@@ -1095,20 +1095,119 @@ local function discoverFrontDoors(storeId, cfg, rt)
     end
 end
 
+local function deleteClosedGuard(rt)
+    if not rt then return end
+    if rt.closedGuardPed and rt.closedGuardPed ~= 0 and DoesEntityExist(rt.closedGuardPed) then
+        DeleteEntity(rt.closedGuardPed)
+    end
+    rt.closedGuardPed = 0
+end
+
+local function clearAllPedsInsideStore(cfg, rt)
+    if not cfg then return end
+    local storeInt = GetInteriorAtCoords(cfg.center.x, cfg.center.y, cfg.center.z)
+    ClearAreaOfPeds(cfg.center.x, cfg.center.y, cfg.center.z, 12.0, 1)
+
+    local guardPed = rt and rt.closedGuardPed or 0
+    local peds = GetGamePool('CPed')
+    for i = 1, #peds do
+        local p = peds[i]
+        if p ~= guardPed and DoesEntityExist(p) and not IsPedAPlayer(p) then
+            local inStore = (storeInt ~= 0 and GetInteriorFromEntity(p) == storeInt)
+                or (#(GetEntityCoords(p) - cfg.center) <= 9.5)
+            if inStore then
+                if NetworkGetEntityIsNetworked(p) and not NetworkHasControlOfEntity(p) then
+                    NetworkRequestControlOfEntity(p)
+                end
+                SetEntityAsMissionEntity(p, true, true)
+                DeleteEntity(p)
+            end
+        end
+    end
+end
+
+local function repairStoreDoors(cfg, rt)
+    if not cfg or not rt then return end
+    for _, d in ipairs(rt.frontDoors or {}) do
+        if not IsDoorRegisteredWithSystem(d.hash) then
+            AddDoorToSystem(d.hash, d.model, d.pos.x, d.pos.y, d.pos.z, false, false, false)
+        end
+        DoorSystemSetHoldOpen(d.hash, false)
+        DoorSystemSetOpenRatio(d.hash, 0.0, false, true)
+        DoorSystemSetDoorState(d.hash, 1, false, true)
+        if DoesEntityExist(d.obj) then
+            SetEntityHealth(d.obj, 1000)
+            ClearEntityLastDamageEntity(d.obj)
+            FreezeEntityPosition(d.obj, true)
+        end
+    end
+
+    -- Repair & tidy staff door prop if streamed nearby
+    local staffObj = findNearestObjectOfModel(cfg.center, cfg.radius, { [`v_ilev_247_offdorr`] = true })
+    if staffObj ~= 0 and DoesEntityExist(staffObj) then
+        SetEntityHealth(staffObj, 1000)
+        ClearEntityLastDamageEntity(staffObj)
+    end
+
+    clearRegisterSwaps(rt)
+end
+
+local function syncClosedStoreGuard(storeId, cfg, rt)
+    if not cfg or not rt then return end
+    local st = getStoreState(storeId)
+    local gCfg = Config.ClosedGuard
+    local wantGuard = (st.closed == true) and (not gCfg or gCfg.enabled ~= false)
+
+    if not wantGuard then
+        deleteClosedGuard(rt)
+        return
+    end
+
+    if rt.closedGuardPed and rt.closedGuardPed ~= 0 and DoesEntityExist(rt.closedGuardPed) then
+        return
+    end
+
+    local mdl = (gCfg and gCfg.model) or `s_m_m_security_01`
+    if not loadModel(mdl) then return end
+
+    local gp = cfg.closedGuardPos or rt.outsideExitPos or cfg.outsideFallbackPos
+    local okG, gz = GetGroundZFor_3dCoord(gp.x, gp.y, gp.z + 2.0, false)
+    local spawnZ = okG and gz or gp.z
+
+    local guard = CreatePed(4, mdl, gp.x, gp.y, spawnZ, gp.w or 180.0, false, false)
+    if guard and guard ~= 0 and DoesEntityExist(guard) then
+        SetEntityAsMissionEntity(guard, true, true)
+        SetEntityInvincible(guard, true)
+        SetEntityProofs(guard, true, true, true, true, true, true, true, true)
+        SetEntityCanBeDamaged(guard, false)
+        SetPedCanRagdoll(guard, false)
+        SetPedCanRagdollFromPlayerImpact(guard, false)
+        SetPedCanBeTargetted(guard, false)
+        SetBlockingOfNonTemporaryEvents(guard, true)
+        SetPedFleeAttributes(guard, 0, false)
+        SetPedCombatAttributes(guard, 17, true)
+        FreezeEntityPosition(guard, true)
+        TaskStartScenarioInPlace(guard, (gCfg and gCfg.scenario) or 'WORLD_HUMAN_GUARD_STAND', 0, true)
+        rt.closedGuardPed = guard
+    end
+    SetModelAsNoLongerNeeded(mdl)
+end
+
 local function applyFrontDoorsClosure(storeId, cfg, rt)
     if not rt then return end
     local st = getStoreState(storeId)
     local closed = (st.closed == true)
 
-    for _, d in ipairs(rt.frontDoors or {}) do
-        if not IsDoorRegisteredWithSystem(d.hash) then
-            AddDoorToSystem(d.hash, d.model, d.pos.x, d.pos.y, d.pos.z, false, false, false)
-        end
-        if closed then
-            DoorSystemSetOpenRatio(d.hash, 0.0, false, true)
-            DoorSystemSetDoorState(d.hash, 1, false, true)
-            if DoesEntityExist(d.obj) then FreezeEntityPosition(d.obj, true) end
-        else
+    if closed then
+        repairStoreDoors(cfg, rt)
+        syncClosedStoreGuard(storeId, cfg, rt)
+    else
+        deleteClosedGuard(rt)
+        for _, d in ipairs(rt.frontDoors or {}) do
+            if not IsDoorRegisteredWithSystem(d.hash) then
+                AddDoorToSystem(d.hash, d.model, d.pos.x, d.pos.y, d.pos.z, false, false, false)
+            end
+            DoorSystemSetHoldOpen(d.hash, false)
             DoorSystemSetDoorState(d.hash, 0, false, true)
             if DoesEntityExist(d.obj) then FreezeEntityPosition(d.obj, false) end
         end
@@ -2193,6 +2292,7 @@ local function teardownStore(storeId)
     if rt.closedGemId and GetResourceState('gem_interaction') == 'started' then
         pcall(function() exports.gem_interaction:Remove(rt.closedGemId) end)
     end
+    deleteClosedGuard(rt)
     clearSafeProps(rt)
     clearNoteProps(rt)
     clearRegisterSwaps(rt)
@@ -2215,6 +2315,8 @@ local function setupStore(storeId, cfg)
         frontDoorCenter      = nil,
         outsideExitPos       = cfg.outsideFallbackPos,
         closedGemId          = nil,
+        closedGuardPed       = 0,
+        lastClosedSweepAt    = 0,
         alarmObj             = 0,
         alarmFaceOffset      = vector3(0.0, 0.0, 0.0),
         alarmPos             = cfg.alarmPos,
@@ -2251,9 +2353,52 @@ local function setupStore(storeId, cfg)
     discoverFrontDoors(storeId, cfg, rt)
     applyFrontDoorsClosure(storeId, cfg, rt)
     TriggerServerEvent('gem_robbery:requestGearStatus')
-    if not getStoreState(storeId).closed then
+    if getStoreState(storeId).closed then
+        clearAllPedsInsideStore(cfg, rt)
+    else
         TriggerServerEvent('gem_robbery:requestNpcSpawn', storeId)
     end
+end
+
+local CLERK_FATHERS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 42, 43, 44 }
+local CLERK_MOTHERS = { 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 45 }
+local CLERK_MALE_HAIR   = { 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 21 }
+local CLERK_FEMALE_HAIR = { 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 14, 15, 17, 18, 20 }
+local CLERK_HAIR_COLORS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 14, 15, 16, 17 }
+
+local function applyRandom247ClerkAppearance(ped, isFemale)
+    SetPedDefaultComponentVariation(ped)
+
+    local father   = CLERK_FATHERS[math.random(1, #CLERK_FATHERS)]
+    local mother   = CLERK_MOTHERS[math.random(1, #CLERK_MOTHERS)]
+    local shapeMix = isFemale and (0.15 + math.random() * 0.35) or (0.55 + math.random() * 0.35)
+    local skinMix  = math.random()
+    SetPedHeadBlendData(ped, mother, father, 0, mother, father, 0, shapeMix, skinMix, 0.0, false)
+
+    local hairList = isFemale and CLERK_FEMALE_HAIR or CLERK_MALE_HAIR
+    local hairCol  = CLERK_HAIR_COLORS[math.random(1, #CLERK_HAIR_COLORS)]
+    SetPedComponentVariation(ped, 2, hairList[math.random(1, #hairList)], 0, 0)
+    SetPedHairColor(ped, hairCol, hairCol)
+    SetPedEyeColor(ped, math.random(0, 7))
+    SetPedHeadOverlay(ped, 2, math.random(0, 12), 0.85)
+    SetPedHeadOverlayColor(ped, 2, 1, hairCol, hairCol)
+    if not isFemale and math.random() <= 0.42 then
+        SetPedHeadOverlay(ped, 1, math.random(0, 10), 0.65)
+        SetPedHeadOverlayColor(ped, 1, 1, hairCol, hairCol)
+    end
+
+    local uCfg = Config.ClerkUniform or {}
+    local uni  = isFemale and uCfg.female or uCfg.male
+    if type(uni) == 'table' then
+        if uni.arms  then SetPedComponentVariation(ped, 3,  uni.arms[1],  uni.arms[2]  or 0, 0) end
+        if uni.pants then SetPedComponentVariation(ped, 4,  uni.pants[1], uni.pants[2] or 0, 0) end
+        if uni.shoes then SetPedComponentVariation(ped, 6,  uni.shoes[1], uni.shoes[2] or 0, 0) end
+        if uni.shirt then SetPedComponentVariation(ped, 8,  uni.shirt[1], uni.shirt[2] or 0, 0) end
+        if uni.vest  then SetPedComponentVariation(ped, 9,  uni.vest[1],  uni.vest[2]  or 0, 0) end
+        if uni.top   then SetPedComponentVariation(ped, 11, uni.top[1],   uni.top[2]   or 0, 0) end
+    end
+    ClearPedProp(ped, 0)
+    ClearPedProp(ped, 1)
 end
 
 -- Server authorizes ONLY ONE player to spawn networked clerk, shoppers & optional security guard
@@ -2262,15 +2407,22 @@ RegisterNetEvent('gem_robbery:doSpawnNpcs', function(storeId)
     if not cfg then return end
 
     local clerkNet = 0
-    if loadModel(cfg.clerkModel) then
+    local useFreemode = (not cfg.clerkModel) and (not Config.ClerkUniform or Config.ClerkUniform.useFreemodeClerks ~= false)
+    local isFemaleClerk = useFreemode and (math.random() < 0.5)
+    local clerkModel = cfg.clerkModel or (isFemaleClerk and `mp_f_freemode_01` or `mp_m_freemode_01`)
+
+    if loadModel(clerkModel) then
         local cp = cfg.clerkPos
-        local clerk = CreatePed(4, cfg.clerkModel, cp.x, cp.y, cp.z, cp.w, true, true)
+        local clerk = CreatePed(4, clerkModel, cp.x, cp.y, cp.z, cp.w, true, true)
+        if useFreemode then
+            applyRandom247ClerkAppearance(clerk, isFemaleClerk)
+        end
         SetEntityAsMissionEntity(clerk, true, true)
         SetBlockingOfNonTemporaryEvents(clerk, true)
         SetPedFleeAttributes(clerk, 0, false)
         TaskStartScenarioInPlace(clerk, CLERK_IDLE_SCENARIOS[1], 0, true)
         clerkNet = PedToNet(clerk)
-        SetModelAsNoLongerNeeded(cfg.clerkModel)
+        SetModelAsNoLongerNeeded(clerkModel)
     end
 
     local shopperNets = {}
@@ -2399,9 +2551,13 @@ CreateThread(function()
                 TriggerServerEvent('gem_robbery:requestGearStatus')
             end
 
-            -- Continuously enforce front door locks when store is closed & eject anyone clipped inside
+            -- Continuously enforce front door locks, security guard & empty interior when store is closed
             if st.closed then
                 applyFrontDoorsClosure(storeId, cfg, rt)
+                if (now - (rt.lastClosedSweepAt or 0)) >= 4000 then
+                    rt.lastClosedSweepAt = now
+                    clearAllPedsInsideStore(cfg, rt)
+                end
                 if inside then
                     local exitPos = rt.outsideExitPos or cfg.outsideFallbackPos
                     SetEntityCoordsNoOffset(ped, exitPos.x, exitPos.y, exitPos.z + 0.05, false, false, false)
@@ -2803,6 +2959,9 @@ RegisterNetEvent('gem_robbery:storeClosed', function(storeId)
     refreshStoreBlip(storeId)
     if rt then
         applyFrontDoorsClosure(storeId, cfg, rt)
+        clearAllPedsInsideStore(cfg, rt)
+    else
+        clearAllPedsInsideStore(cfg, nil)
     end
 
     local ped      = PlayerPedId()
@@ -3000,6 +3159,22 @@ exports('GetPlayerStoreArea', function(storeId)
         if a ~= 'outside' then return a, id end
     end
     return 'outside', nil
+end)
+
+exports('IsStoreClosed', function(storeId)
+    local st = storesState[storeId]
+    return (st and st.closed == true) or false
+end)
+
+exports('IsStoreRobberyActive', function(storeId)
+    local st = storesState[storeId]
+    return (st and st.active == true and st.closed ~= true) or false
+end)
+
+exports('GetStoreClerk', function(storeId)
+    local netInfo = storeNpcsNet[storeId]
+    if not netInfo or not netInfo.clerkNet then return 0 end
+    return resolveNetPed(netInfo.clerkNet)
 end)
 
 -- Read-only snapshot for depot_devtools debug overlay

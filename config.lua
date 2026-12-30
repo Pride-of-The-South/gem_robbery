@@ -10,6 +10,40 @@ Config.ClosureDelaySec = 60
 Config.StoreLockMinSec = 2 * 3600 -- 7200s (2 hours IRL)
 Config.StoreLockMaxSec = 4 * 3600 -- 14400s (4 hours IRL)
 
+-- Immortal, immovable security guard stationed outside a robbed & closed store
+Config.ClosedGuard = {
+    enabled  = true,
+    model    = `s_m_m_security_01`,
+    scenario = 'WORLD_HUMAN_GUARD_STAND',
+}
+
+-- =============================================================================
+-- 24/7 STORE CLERK APPEARANCE (RANDOMIZED DIVERSE FREEMODE PED + UNIFORM)
+-- =============================================================================
+-- Replaces the fixed vanilla `mp_m_shopkeep_01` stereotype with randomized male
+-- and female freemode peds wearing a 24/7 colour-matched retail uniform.
+-- Swap `top` (comp 11) or `vest` (comp 9) to custom streamed 24/7 apron/shirt
+-- drawable IDs once custom clothing assets are added.
+Config.ClerkUniform = {
+    useFreemodeClerks = true,
+    male = {
+        arms  = { 0,  0 }, -- Short-sleeve bare arms
+        shirt = { 15, 0 }, -- No undershirt
+        top   = { 9,  2 }, -- Green collared retail polo (24/7 green)
+        pants = { 10, 0 }, -- Dark work trousers
+        shoes = { 1,  0 }, -- Work sneakers
+        vest  = { 0,  0 }, -- Optional custom apron overlay (comp 9)
+    },
+    female = {
+        arms  = { 14, 0 }, -- Short-sleeve bare arms
+        shirt = { 15, 0 }, -- No undershirt
+        top   = { 14, 2 }, -- Green retail polo/work top (24/7 green)
+        pants = { 6,  0 }, -- Dark work trousers
+        shoes = { 1,  0 }, -- Work sneakers
+        vest  = { 0,  0 }, -- Optional custom apron overlay (comp 9)
+    },
+}
+
 -- =============================================================================
 -- MAP BLIPS FOR ALL CONFIGURED 24/7 SUPERMARKETS
 -- =============================================================================
@@ -129,13 +163,14 @@ local function build247Store(def)
         frontDoorModels      = { `v_ilev_247door`, `v_ilev_247door_r` },
         frontDoorFallbackPos = toV3(2.61, -3.08, 0.00),
         outsideFallbackPos   = toV4(0.78, -4.58, -0.17, 180.0),
+        closedGuardPos       = toV4(2.60, -4.15, -0.17, 180.0),
 
         -- Optional armed security guard (set guardPos = vector4(...) on higher-tier stores)
         guardModel           = def.guardModel,
         guardPos             = def.guardPos,
 
         -- Clerk & shopper NPCs (network-synced once by server across all players)
-        clerkModel           = def.clerkModel or `mp_m_shopkeep_01`,
+        clerkModel           = def.clerkModel, -- nil = random diverse freemode ped in Config.ClerkUniform
         clerkPos             = vector4(ox, oy, oz, def.clerkHeading or ((271.66 + yaw) % 360.0)),
         shoppers             = {
             { model = shopperModels[1], coords = toV4(5.23,  1.27, 0.00, 180.0) },
