@@ -370,6 +370,7 @@ local function registerRobberyItems()
         exports['ewe-inventory']:RegisterItem(Config.StickyBombItem or 'sticky_bomb', {
             Label       = 'Sticky Bomb',
             Description = 'Remote C4 explosive capable of blowing open safes.',
+            Image       = 'https://cfx-nui-gem_shops/web/images/sticky_bomb.svg',
             Width       = 2,
             Height      = 1,
             Stackable   = true,
@@ -378,6 +379,7 @@ local function registerRobberyItems()
         exports['ewe-inventory']:RegisterItem(Config.ZipTieItem or 'zip_tie', {
             Label       = 'Zip Ties',
             Description = 'Heavy-duty nylon ties to restrain clerks and witnesses.',
+            Image       = 'https://cfx-nui-gem_shops/web/images/zip_tie.svg',
             Width       = 1,
             Height      = 1,
             Stackable   = true,
