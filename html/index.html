@@ -2,188 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>gem_robbery hud &amp; audio</title>
+<title>gem_robbery audio</title>
 <style>
-    * { box-sizing: border-box; }
     html, body {
         margin: 0;
         padding: 0;
-        width: 100%;
-        height: 100%;
-        overflow: hidden;
         background: transparent;
         pointer-events: none;
-        user-select: none;
-        font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-    }
-
-    #bars-layer {
-        position: fixed;
-        inset: 0;
-        pointer-events: none;
-    }
-
-    .npc-bar-wrap {
-        position: fixed;
-        top: 0;
-        left: 0;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 3px;
-        will-change: transform, opacity;
-        transform-origin: center bottom;
-    }
-
-    .npc-call-badge {
-        display: none;
-        padding: 2px 6px;
-        border-radius: 999px;
-        background: rgba(185, 28, 28, 0.92);
-        border: 1px solid rgba(254, 202, 202, 0.75);
-        color: #fff;
-        font-size: 9px;
-        font-weight: 700;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
-        white-space: nowrap;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
-        animation: pulseCall 0.7s ease-in-out infinite alternate;
-    }
-
-    .npc-bar-wrap.calling .npc-call-badge {
-        display: block;
-    }
-
-    .npc-bar-track {
-        width: 68px;
-        height: 6px;
-        border-radius: 999px;
-        background: rgba(10, 12, 16, 0.78);
-        border: 1px solid rgba(255, 255, 255, 0.22);
-        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
         overflow: hidden;
-        transition: border-color 0.14s ease, box-shadow 0.14s ease;
-    }
-
-    .npc-bar-wrap.aimed .npc-bar-track {
-        border-color: rgba(255, 255, 255, 0.72);
-        box-shadow: 0 0 9px rgba(255, 255, 255, 0.35), 0 2px 6px rgba(0, 0, 0, 0.65);
-    }
-
-    .npc-bar-wrap.low .npc-bar-track,
-    .npc-bar-wrap.calling .npc-bar-track {
-        border-color: rgba(248, 113, 113, 0.85);
-        box-shadow: 0 0 10px rgba(239, 68, 68, 0.55), 0 2px 6px rgba(0, 0, 0, 0.65);
-    }
-
-    .npc-bar-fill {
-        height: 100%;
-        width: 100%;
-        border-radius: 999px;
-        background: #f8fafc;
-        transition: width 0.16s linear, background-color 0.18s ease;
-    }
-
-    .npc-bar-wrap.mid .npc-bar-fill {
-        background: #f59e0b;
-    }
-
-    .npc-bar-wrap.low .npc-bar-fill,
-    .npc-bar-wrap.calling .npc-bar-fill {
-        background: #ef4444;
-    }
-
-    @keyframes pulseCall {
-        from { opacity: 0.72; transform: scale(0.97); }
-        to   { opacity: 1.00; transform: scale(1.03); }
     }
 </style>
 </head>
 <body>
-<div id="bars-layer"></div>
 <script>
 (() => {
-    // =========================================================================
-    // OVERHEAD NPC INTIMIDATION BARS (POOLED DOM — ZERO THRASH)
-    // =========================================================================
-    const barsLayer = document.getElementById('bars-layer');
-    const barPool = new Map();
-
-    function getOrCreateBar(id) {
-        let entry = barPool.get(id);
-        if (entry) return entry;
-
-        const wrap = document.createElement('div');
-        wrap.className = 'npc-bar-wrap';
-
-        const badge = document.createElement('div');
-        badge.className = 'npc-call-badge';
-        badge.textContent = 'CALLING 911';
-
-        const track = document.createElement('div');
-        track.className = 'npc-bar-track';
-
-        const fill = document.createElement('div');
-        fill.className = 'npc-bar-fill';
-
-        track.appendChild(fill);
-        wrap.appendChild(badge);
-        wrap.appendChild(track);
-        barsLayer.appendChild(wrap);
-
-        entry = { wrap, fill, badge };
-        barPool.set(id, entry);
-        return entry;
-    }
-
-    function renderBars(items) {
-        const list = Array.isArray(items) ? items : [];
-        const seen = new Set();
-        const w = window.innerWidth;
-        const h = window.innerHeight;
-
-        for (let i = 0; i < list.length; i++) {
-            const it = list[i];
-            if (!it || !it.id) continue;
-            seen.add(it.id);
-
-            const el = getOrCreateBar(it.id);
-            const px = (Number(it.x) || 0) * w;
-            const py = (Number(it.y) || 0) * h;
-            const scale = Math.max(0.72, Math.min(1.12, Number(it.scale) || 1));
-            const pct = Math.max(0, Math.min(100, (Number(it.v) || 0) * 100));
-            const calling = it.calling === true;
-            const aimed = it.aimed === true;
-
-            el.wrap.style.display = 'flex';
-            el.wrap.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -100%) scale(${scale.toFixed(3)})`;
-            el.fill.style.width = `${pct.toFixed(1)}%`;
-
-            let cls = 'npc-bar-wrap';
-            if (calling) {
-                cls += ' calling';
-            } else if (pct < 25) {
-                cls += ' low';
-            } else if (pct < 55) {
-                cls += ' mid';
-            }
-            if (aimed) {
-                cls += ' aimed';
-            }
-            if (el.wrap.className !== cls) {
-                el.wrap.className = cls;
-            }
-        }
-
-        for (const [id, el] of barPool.entries()) {
-            if (!seen.has(id)) {
-                el.wrap.remove();
-                barPool.delete(id);
-            }
-        }
-    }
-
     // =========================================================================
     // ZERO-FILE WEB AUDIO ENGINE (ALARM KLAXON & ROBBERY SFX)
     // =========================================================================
@@ -413,9 +245,7 @@
     window.addEventListener('message', (event) => {
         const d = event.data;
         if (!d) return;
-        if (d.action === 'bars') {
-            renderBars(d.items);
-        } else if (d.action === 'alarm') {
+        if (d.action === 'alarm') {
             const vol = Number(d.volume) || 0;
             if (d.active && vol > 0.001) {
                 startAlarm(vol);

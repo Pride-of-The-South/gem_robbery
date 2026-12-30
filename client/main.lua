@@ -16,7 +16,6 @@ local storeBars     = {} -- [storeId] = { [npcKey] = { v, aimed, calling } }
 local activeStores  = {} -- [storeId] = runtime table
 local storeBlips    = {} -- [storeId] = { handle = blip, closed = bool }
 local activeBombProps = {}
-local barsVisibleOnNui = false
 local isBusy        = false
 local debugMode     = false
 local alarmActive   = false
@@ -2744,15 +2743,84 @@ CreateThread(function()
 end)
 
 -- =============================================================================
--- SERVER-SYNCED OVERHEAD NUI INTIMIDATION BARS (0.00 ms WHEN IDLE!)
+-- SERVER-SYNCED NATIVE 3D-WELDED OVERHEAD INTIMIDATION BARS (0.00 ms WHEN IDLE!)
 -- =============================================================================
+-- Drawn every frame via GTA V's native SetDrawOrigin + DrawRect in the 3D GPU
+-- render pass (identical to gem_interaction) -> ZERO NUI IPC lag, 100% locked
+-- to the NPC's head bone even during rapid camera pans!
 RegisterNetEvent('gem_robbery:syncBars', function(storeId, bars)
     if not storeId then return end
     storeBars[storeId] = type(bars) == 'table' and bars or {}
 end)
 
+local function drawWorldIntimidationBar(wx, wy, wz, fillVal, aimed, calling, scale, aspect, now)
+    local barW = 0.036 * scale
+    local barH = 0.0058 * scale
+    local padY = 0.0014 * scale
+    local padX = padY / aspect
+    local v    = math.max(0.0, math.min(1.0, fillVal))
+
+    -- Border & fill colours (white -> amber -> red)
+    local br, bg, bb, ba = 255, 255, 255, 76
+    if calling or v < 0.25 then
+        local pulse = 0.72 + 0.28 * math.sin(now * 0.012)
+        br, bg, bb, ba = 248, 113, 113, math.floor(230 * pulse)
+    elseif aimed then
+        br, bg, bb, ba = 255, 255, 255, 220
+    end
+
+    local fr, fg, fb = 248, 250, 252
+    if calling or v < 0.25 then
+        fr, fg, fb = 239, 68, 68
+    elseif v < 0.55 then
+        fr, fg, fb = 245, 158, 11
+    end
+
+    SetDrawOrigin(wx, wy, wz, 0)
+
+    -- Soft outer shadow
+    DrawRect(0.0, 0.0, barW + (padX * 4.0), barH + (padY * 4.0), 0, 0, 0, 88)
+    -- Crisp border
+    DrawRect(0.0, 0.0, barW + (padX * 2.0), barH + (padY * 2.0), br, bg, bb, ba)
+    -- Dark frosted track
+    DrawRect(0.0, 0.0, barW, barH, 10, 12, 16, 218)
+    -- Left-aligned smooth fill
+    if v > 0.005 then
+        local fillW = barW * v
+        local fillX = -(barW * 0.5) + (fillW * 0.5)
+        DrawRect(fillX, 0.0, fillW, barH, fr, fg, fb, 245)
+    end
+
+    -- Pulsing "CALLING 911" badge centered above the bar
+    if calling then
+        local pulse  = 0.78 + 0.22 * math.sin(now * 0.012)
+        local badgeW = 0.044 * scale
+        local badgeH = 0.0165 * scale
+        local badgeY = -(barH * 0.5) - (0.0125 * scale)
+        local bPadY  = 0.0012 * scale
+        local bPadX  = bPadY / aspect
+
+        DrawRect(0.0, badgeY, badgeW + (bPadX * 2.0), badgeH + (bPadY * 2.0), 254, 202, 202, math.floor(195 * pulse))
+        DrawRect(0.0, badgeY, badgeW, badgeH, 185, 28, 28, math.floor(235 * pulse))
+
+        SetTextFont(4)
+        SetTextScale(0.0, 0.205 * scale)
+        SetTextColour(255, 255, 255, math.floor(255 * pulse))
+        SetTextCentre(true)
+        SetTextDropShadow()
+        BeginTextCommandDisplayText('STRING')
+        AddTextComponentSubstringPlayerName('CALLING 911')
+        EndTextCommandDisplayText(0.0, badgeY - (0.0080 * scale))
+    end
+
+    ClearDrawOrigin()
+end
+
 CreateThread(function()
-    local losCache = {}
+    local losCache   = {}
+    local smoothVals = {}
+    local lastFrame  = GetGameTimer()
+
     while true do
         local anyEligibleStore = false
         local ped = PlayerPedId()
@@ -2771,21 +2839,26 @@ CreateThread(function()
         end
 
         if not anyEligibleStore or IsPauseMenuActive() then
-            if barsVisibleOnNui then
-                barsVisibleOnNui = false
-                SendNUIMessage({ action = 'bars', items = {} })
+            if next(smoothVals) ~= nil then
+                smoothVals = {}
             end
             Wait(450)
+            lastFrame = GetGameTimer()
         else
-            local now = GetGameTimer()
-            local items = {}
+            local now    = GetGameTimer()
+            local dt     = math.min(0.1, math.max(0.001, (now - lastFrame) * 0.001))
+            lastFrame    = now
+            local aspect = GetAspectRatio(false)
+            if aspect < 0.5 then aspect = 1.777 end
+            local lerpK  = math.min(1.0, dt * 12.0)
+
             for storeId, rt in pairs(activeStores) do
-                local st   = getStoreState(storeId)
-                local cfg  = Config.Stores[storeId]
-                local bars = storeBars[storeId]
+                local st      = getStoreState(storeId)
+                local cfg     = Config.Stores[storeId]
+                local bars    = storeBars[storeId]
                 local netInfo = storeNpcsNet[storeId]
                 if cfg and st.active and not st.closed and bars and netInfo and (rt.wasInside or #(pPos - cfg.center) <= (cfg.radius + 3.0)) then
-                    local function appendBar(npcPed, npcKey)
+                    local function renderNpcBar(npcPed, npcKey)
                         local b = bars[npcKey]
                         if not b or npcPed == 0 or not DoesEntityExist(npcPed) or IsEntityDead(npcPed) then return end
                         local head = GetPedBoneCoords(npcPed, 31086, 0.0, 0.0, 0.0)
@@ -2800,32 +2873,34 @@ CreateThread(function()
                         end
                         if not lc.ok then return end
 
-                        local onScreen, sx, sy = GetScreenCoordFromWorldCoord(head.x, head.y, head.z + 0.34)
-                        if onScreen then
-                            local scale = 1.06 - (dist / 16.0) * 0.28
-                            items[#items + 1] = {
-                                id      = cacheKey,
-                                x       = sx,
-                                y       = sy,
-                                v       = b.v or 0.0,
-                                aimed   = b.aimed == true,
-                                calling = b.calling == true,
-                                scale   = scale,
-                            }
+                        local targetV = tonumber(b.v) or 0.0
+                        local curV = smoothVals[cacheKey]
+                        if curV == nil then
+                            curV = targetV
+                        else
+                            curV = curV + (targetV - curV) * lerpK
                         end
+                        smoothVals[cacheKey] = curV
+
+                        local scale = math.max(0.70, math.min(1.06, 1.06 - (dist / 16.0) * 0.28))
+                        drawWorldIntimidationBar(
+                            head.x, head.y, head.z + 0.34,
+                            curV,
+                            b.aimed == true,
+                            b.calling == true,
+                            scale,
+                            aspect,
+                            now
+                        )
                     end
 
-                    appendBar(resolveNetPed(netInfo.clerkNet), 'clerk')
+                    renderNpcBar(resolveNetPed(netInfo.clerkNet), 'clerk')
                     for idx, sNet in pairs(netInfo.shoppers or {}) do
-                        appendBar(resolveNetPed(sNet), 'shopper_' .. idx)
+                        renderNpcBar(resolveNetPed(sNet), 'shopper_' .. idx)
                     end
                 end
             end
 
-            if #items > 0 or barsVisibleOnNui then
-                barsVisibleOnNui = (#items > 0)
-                SendNUIMessage({ action = 'bars', items = items })
-            end
             Wait(0)
         end
     end
@@ -3267,7 +3342,6 @@ end)
 AddEventHandler('onResourceStop', function(res)
     if res ~= GetCurrentResourceName() then return end
     setAlarmNui(false, 0.0)
-    SendNUIMessage({ action = 'bars', items = {} })
     removeAllStoreBlips()
     for id, obj in pairs(activeBombProps) do
         if DoesEntityExist(obj) then DeleteEntity(obj) end
