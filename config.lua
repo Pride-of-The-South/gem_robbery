@@ -161,7 +161,7 @@ local function build247Store(def)
 
         -- Built-in MLO prop anchors (auto-discovery locks GI dead-center on real prop faces!)
         safePos              = toV3(3.71, 7.82, -0.48), -- Built-in back-office safe (upgraded via CreateModelHide + p_v_43_safe_s)
-        alarmPos             = toV3(3.73, 8.10,  1.02), -- Grey wall breaker box fallback (dead-center)
+        alarmPos             = toV3(1.42, 4.94,  0.59), -- v_res_tre_alarmbox beside the staff door
         cctvRackPos          = toV3(4.55, 7.82,  0.45), -- Stacked green CCTV monitors beside beige CRT
         dvrFallbackPos       = toV3(5.08, 7.67,  0.15), -- Office desk PC fallback (used for desk note anchor)
 

@@ -1330,6 +1330,7 @@ RegisterNetEvent('gem_robbery:startRobbery', function(storeId, reason, enteredFr
     st.lastRobberSrc = src
     local allowedReasons = {
         weapon       = true,
+        register     = true,
         rear_entry   = true,
         staff_door   = true,
         clerk_caught = true,
@@ -1341,7 +1342,7 @@ RegisterNetEvent('gem_robbery:startRobbery', function(storeId, reason, enteredFr
         st.startReason    = cleanReason
         st.closeAt        = nil
         st.closeRemaining = 0
-        if cleanReason == 'weapon' then
+        if cleanReason == 'weapon' or cleanReason == 'register' then
             if st.clerkState == 'idle' then
                 st.clerkState = 'scared'
                 ensureIntimEntry(storeId, 'clerk', true, 0.85)
@@ -1354,8 +1355,8 @@ RegisterNetEvent('gem_robbery:startRobbery', function(storeId, reason, enteredFr
             end
         end
         changed = true
-    elseif cleanReason == 'weapon' then
-        -- Gun drawn inside after stealth rear_entry -> alert clerk & shoppers into holdup!
+    elseif cleanReason == 'weapon' or cleanReason == 'register' then
+        -- Gun drawn or till cracked inside after stealth rear_entry -> alert clerk & shoppers into holdup!
         if st.clerkState == 'idle' then
             st.clerkState = 'scared'
             ensureIntimEntry(storeId, 'clerk', true, 0.85)

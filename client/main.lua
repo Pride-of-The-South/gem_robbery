@@ -146,6 +146,7 @@ end
 
 -- Model hash tables for auto-discovering real MLO props inside v_shop_247
 local ALARM_BOX_MODELS = {
+    [`v_res_tre_alarmbox`]     = true,
     [`v_ind_cm_electricbox`]   = true,
     [`v_serv_electricbox_01`]  = true,
     [`v_ret_247_elecbx`]       = true,
@@ -1140,8 +1141,8 @@ local function discoverStoreProps(storeId, cfg, rt)
 
     local officeFrontRef = vector3(cfg.center.x, cfg.center.y, cfg.safePos.z)
 
-    -- 1. Wall Alarm / Breaker Box (face-locked when entity exists)
-    rt.alarmObj = findNearestObjectOfModel(cfg.alarmPos, 3.0, ALARM_BOX_MODELS)
+    -- 1. Wall Alarm Panel beside staff door (static MLO prop falls back cleanly to cfg.alarmPos AddPoint)
+    rt.alarmObj = findNearestObjectOfModel(cfg.alarmPos, 1.1, ALARM_BOX_MODELS)
     if rt.alarmObj ~= 0 and DoesEntityExist(rt.alarmObj) then
         rt.alarmFaceOffset = getEntityFaceOffset(rt.alarmObj, officeFrontRef)
         rt.alarmPos = GetOffsetFromEntityInWorldCoords(rt.alarmObj, rt.alarmFaceOffset.x, rt.alarmFaceOffset.y, rt.alarmFaceOffset.z)
@@ -1782,12 +1783,16 @@ local function registerStoreInteractions(storeId, cfg, rt)
             end,
             canInteract  = function()
                 local st = getStoreState(storeId)
-                return st.active and not isBusy and not st.closed
+                return not isBusy and not st.closed
                     and not st.registersLooted[regKey]
                     and not isLockedByOther(st, lockKey)
                     and getStoreArea(storeId, cfg, PlayerPedId()) == 'front'
             end,
             onSelect     = function()
+                local curSt = getStoreState(storeId)
+                if not curSt.active or curSt.clerkState == 'idle' then
+                    TriggerServerEvent('gem_robbery:startRobbery', storeId, 'register', false)
+                end
                 runAnimatedAction({
                     storeId     = storeId,
                     lockKey     = lockKey,
