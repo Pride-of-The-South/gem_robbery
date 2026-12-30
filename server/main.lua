@@ -90,7 +90,20 @@ local function rollStoreSecret(storeId)
     }
 end
 
-local function newStoreState()
+local PERSONALITY_POOL = { 'timid', 'nervous', 'nervous', 'stubborn', 'sneaky', 'brave' }
+
+local function rollStorePersonalities(storeId)
+    local cfg = Config.Stores[storeId]
+    local out = {
+        clerk = PERSONALITY_POOL[math.random(1, #PERSONALITY_POOL)],
+    }
+    for idx in ipairs(cfg and cfg.shoppers or {}) do
+        out['shopper_' .. idx] = PERSONALITY_POOL[math.random(1, #PERSONALITY_POOL)]
+    end
+    return out
+end
+
+local function newStoreState(storeId)
     return {
         active           = false,
         startReason      = nil,
@@ -107,8 +120,11 @@ local function newStoreState()
         clerkAlertRemaining = 0,
         clerkAlertSrc       = nil,
         clerkEmptiedTill    = false,
+        counterBagReady     = false,    -- true while clerk's physical cash bag is sitting on the counter awaiting pickup
+        counterBagValue     = 0,
+        npcPersonalities    = storeId and rollStorePersonalities(storeId) or {},
         shopperStates    = {},     -- [idx] = 'idle' | 'scared' | 'hands_up' | 'calling_911' | 'reported' | 'tied' | 'dead'
-        npcBars          = {},     -- [npcKey] = { v = 0..1, aimed = bool, calling = bool }
+        npcBars          = {},     -- [npcKey] = { v = 0..1, aimed = bool, calling = bool, low = bool }
         codeDiscovered   = false,
         knownCode        = nil,
         searchedSpots    = {},
@@ -140,7 +156,7 @@ end
 
 local function ensureStore(storeId)
     if not Config.Stores[storeId] then return nil end
-    if not storesState[storeId] then storesState[storeId] = newStoreState() end
+    if not storesState[storeId] then storesState[storeId] = newStoreState(storeId) end
     if not storeSecrets[storeId] then storeSecrets[storeId] = rollStoreSecret(storeId) end
     if not storeNpcs[storeId] then storeNpcs[storeId] = newNpcState() end
     if not storeOccupants[storeId] then storeOccupants[storeId] = {} end
@@ -230,7 +246,7 @@ end
 CreateThread(function()
     math.randomseed(os.time())
     for id in pairs(Config.Stores) do
-        storesState[id]    = newStoreState()
+        storesState[id]    = newStoreState(id)
         storeSecrets[id]   = rollStoreSecret(id)
         storeNpcs[id]      = newNpcState()
         storeOccupants[id] = {}
@@ -303,9 +319,11 @@ local function isTargetAlreadyDone(st, lockKey)
     elseif lockKey == 'safe_cash' then
         return st.safeState ~= 'open' or st.safeLooted == true
     elseif lockKey == 'clerk_till' then
-        return st.clerkEmptiedTill == true or st.clerkState ~= 'hands_up'
+        return st.clerkEmptiedTill == true or (st.clerkState ~= 'hands_up' and st.clerkState ~= 'scared')
+    elseif lockKey == 'counter_bag' then
+        return st.counterBagReady ~= true
     elseif lockKey == 'clerk_tie' then
-        return st.clerkState ~= 'hands_up'
+        return st.clerkState == 'tied' or st.clerkState == 'dead'
     elseif lockKey == 'clerk_code' then
         return st.codeDiscovered == true or st.safeCracked == true
     end
@@ -536,7 +554,7 @@ local function resetStore(storeId)
     if not cfg then return end
 
     despawnStoreNpcs(storeId)
-    storesState[storeId]       = newStoreState()
+    storesState[storeId]       = newStoreState(storeId)
     storeSecrets[storeId]      = rollStoreSecret(storeId)
     storeOccupants[storeId]    = {}
     storeIntimidation[storeId] = {}
@@ -940,11 +958,20 @@ end)
 -- =============================================================================
 -- SERVER-AUTHORITATIVE NPC INTIMIDATION BARS, PANIC, 911 CALLS & KILLS
 -- =============================================================================
-local function rollDrainSec(isClerk)
+local function getNpcPersonalityCfg(storeId, npcKey)
+    local st = storesState[storeId]
+    local trait = st and st.npcPersonalities and st.npcPersonalities[npcKey] or 'nervous'
+    local pool = Config.NpcPersonalities or {}
+    return pool[trait] or { drainMult = 1.0, meleeMult = 1.0, phoneMult = 1.0 }, trait
+end
+
+local function rollDrainSec(storeId, npcKey, isClerk)
     local lo = isClerk and (Config.ClerkDrainMinSec or 6) or (Config.ShopperDrainMinSec or 7)
     local hi = isClerk and (Config.ClerkDrainMaxSec or 14) or (Config.ShopperDrainMaxSec or 15)
     if hi < lo then hi = lo end
-    return lo + math.random() * (hi - lo)
+    local pCfg = getNpcPersonalityCfg(storeId, npcKey)
+    local mult = pCfg.drainMult or 1.0
+    return (lo + math.random() * (hi - lo)) * mult
 end
 
 local function isBarEligibleState(state)
@@ -961,7 +988,7 @@ local function ensureIntimEntry(storeId, npcKey, isClerk, initialValue)
     if not entry then
         entry = {
             value      = initialValue or 1.0,
-            drainSec   = rollDrainSec(isClerk),
+            drainSec   = rollDrainSec(storeId, npcKey, isClerk),
             aimedBy    = {},
             callEndsAt = nil,
             wasAimed   = false,
@@ -1211,7 +1238,7 @@ CreateThread(function()
 
                         if isAimed then
                             if not e.wasAimed then
-                                e.drainSec = rollDrainSec(isClerk)
+                                e.drainSec = rollDrainSec(storeId, key, isClerk)
                             end
                             e.wasAimed = true
                             e.value = math.min(1.0, e.value + refillRate * dt)
@@ -1251,20 +1278,21 @@ CreateThread(function()
                                 if e.value <= 0.0 then
                                     if isClerk then
                                         -- Shopkeeper drained: panic button ONLY if alarm is still active!
+                                        local pCfg = getNpcPersonalityCfg(storeId, key)
                                         local alarmActiveNow = (not st.alarmDisabled and not st.alarmTriggered)
                                         if alarmActiveNow and math.random() <= (Config.ClerkPanicChance or 0.65) then
                                             local rSrc = pickStoreRobberSrc(storeId)
                                             e.value    = 0.50
-                                            e.drainSec = rollDrainSec(true)
+                                            e.drainSec = rollDrainSec(storeId, key, true)
                                             st.clerkState = 'scared'
                                             stateChanged = true
                                             triggerStoreAlarm(rSrc, storeId, 'CLERK_PANIC_BUTTON')
                                             notifyStoreCrew(storeId, 'The clerk hit the silent panic button!', 'error')
                                         else
-                                            -- Alarm disabled (or panic missed): rare melee / phone (no alarm) / cower
+                                            -- Alarm disabled (or panic missed): personality-weighted melee / phone / cower
                                             local roll = math.random()
-                                            local meleeCh = Config.ClerkMeleeChance or 0.10
-                                            local phoneCh = Config.ClerkPhoneChance or 0.35
+                                            local meleeCh = math.min(0.28, (Config.ClerkMeleeChance or 0.10) * (pCfg.meleeMult or 1.0))
+                                            local phoneCh = math.min(0.65, (Config.ClerkPhoneChance or 0.35) * (pCfg.phoneMult or 1.0))
                                             if roll <= meleeCh then
                                                 st.clerkState = 'armed'
                                                 intim[key] = nil
@@ -1278,20 +1306,26 @@ CreateThread(function()
                                                 stateChanged  = true
                                                 notifyStoreCrew(storeId, 'The clerk is pulling a phone to call 911 — aim at them!', 'error')
                                             else
-                                                -- Cowering in fear: re-roll a shorter random drain window
+                                                -- Cowering in fear: re-roll a random drain window
                                                 st.clerkState = 'scared'
                                                 e.value       = 0.45
-                                                e.drainSec    = rollDrainSec(true)
+                                                e.drainSec    = rollDrainSec(storeId, key, true)
                                                 stateChanged  = true
                                             end
                                         end
                                     else
-                                        -- Shopper drained: phone anim -> calls cops (alarm does NOT sound!)
-                                        st.shopperStates[shopperIdx] = 'calling_911'
-                                        e.callEndsAt = nowMs + (Config.WitnessCallDurationMs or 6000)
-                                        e.value      = 0.0
-                                        stateChanged = true
-                                        notifyStoreCrew(storeId, 'A shopper pulled out a phone to call 911 — aim at them!', 'error')
+                                        -- Shopper drained: personality-weighted phone call vs panicked cower
+                                        local pCfg = getNpcPersonalityCfg(storeId, key)
+                                        if math.random() <= math.min(0.95, 0.72 * (pCfg.phoneMult or 1.0)) then
+                                            st.shopperStates[shopperIdx] = 'calling_911'
+                                            e.callEndsAt = nowMs + (Config.WitnessCallDurationMs or 6000)
+                                            e.value      = 0.0
+                                            stateChanged = true
+                                            notifyStoreCrew(storeId, 'A shopper pulled out a phone to call 911 — aim at them!', 'error')
+                                        else
+                                            e.value    = 0.40
+                                            e.drainSec = rollDrainSec(storeId, key, false)
+                                        end
                                     end
                                 end
                             end
@@ -1299,10 +1333,12 @@ CreateThread(function()
 
                         local curState = isClerk and st.clerkState or st.shopperStates[shopperIdx]
                         if isBarEligibleState(curState) then
+                            local roundedV = math.floor((e.value or 0.0) * 1000 + 0.5) / 1000
                             nextBars[key] = {
-                                v       = math.floor((e.value or 0.0) * 1000 + 0.5) / 1000,
+                                v       = roundedV,
                                 aimed   = isAimed,
                                 calling = (curState == 'calling_911'),
+                                low     = (not isAimed and roundedV > 0.0 and roundedV <= (Config.NerveTelegraphThreshold or 0.35)),
                             }
                         end
                     end
@@ -1480,15 +1516,33 @@ RegisterNetEvent('gem_robbery:clerkEmptyTill', function(storeId, preferredRegKey
         st.registersLooted[preferredRegKey] = true
         releaseStoreLock(storeId, 'register:' .. preferredRegKey)
     end
+
+    local pay = math.random(Config.Payouts.register.min, Config.Payouts.register.max)
+    st.counterBagReady = true
+    st.counterBagValue = pay
     syncStore(storeId)
 
     local cfg = Config.Stores[storeId]
     if cfg then
         broadcastFx(storeId, 'clerk_cash_bag', { x = cfg.clerkPos.x, y = cfg.clerkPos.y, z = cfg.clerkPos.z })
     end
+    notifyPlayer(src, 'The clerk dropped the cash bag on the counter — grab it!', 'success')
+    notifyStoreCrew(storeId, 'Clerk dropped a cash bag on the counter!', 'success', src)
+end)
 
-    local pay = math.random(Config.Payouts.register.min, Config.Payouts.register.max)
-    grantCash(src, pay, 'Clerk Handed Over Till')
+RegisterNetEvent('gem_robbery:grabCounterBag', function(storeId)
+    local src = source
+    local st = ensureStore(storeId)
+    releaseStoreLock(storeId, 'counter_bag')
+    if not st or st.closed or not st.counterBagReady then return end
+
+    local pay = tonumber(st.counterBagValue) or math.random(Config.Payouts.register.min, Config.Payouts.register.max)
+    st.counterBagReady = false
+    st.counterBagValue = 0
+    st.active = true
+    st.closeAt = nil
+    syncStore(storeId)
+    grantCash(src, pay, 'Counter Cash Bag')
 end)
 
 RegisterNetEvent('gem_robbery:clerkReact', function(storeId, action)
@@ -1677,6 +1731,7 @@ RegisterNetEvent('gem_robbery:trySafeCode', function(storeId, enteredCode)
     local clean = tostring(enteredCode or ''):gsub('%s+', '')
     if clean ~= secret.safeCode then
         notifyPlayer(src, 'Wrong safe code!', 'error')
+        TriggerClientEvent('gem_robbery:safeCodeResult', src, storeId, false)
         broadcastFx(storeId, 'safe_code_wrong', { x = cfg.safePos.x, y = cfg.safePos.y, z = cfg.safePos.z })
         if not st.alarmDisabled then
             triggerStoreAlarm(src, storeId, 'SAFE_BREACH_ALARM')
@@ -1691,6 +1746,7 @@ RegisterNetEvent('gem_robbery:trySafeCode', function(storeId, enteredCode)
     st.closeAt     = nil
     st.closeRemaining = 0
     syncStore(storeId)
+    TriggerClientEvent('gem_robbery:safeCodeResult', src, storeId, true)
     broadcastFx(storeId, 'safe_opened', { x = cfg.safePos.x, y = cfg.safePos.y, z = cfg.safePos.z })
     notifyPlayer(src, 'Safe unlocked — grab the cash inside!', 'success')
     notifyStoreCrew(storeId, 'Partner unlocked the safe!', 'success', src)

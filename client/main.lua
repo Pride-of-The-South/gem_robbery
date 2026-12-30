@@ -229,6 +229,56 @@ local SHOPPER_IDLE_SCENARIOS = {
     'WORLD_HUMAN_STAND_IMPATIENT',
 }
 
+local function setPedMood(ped, mood)
+    if ped and ped ~= 0 and DoesEntityExist(ped) and not IsEntityDead(ped) then
+        pcall(SetFacialIdleAnimOverride, ped, mood or 'mood_normal_1', 0)
+    end
+end
+
+-- Attach a lightweight client-side visual prop to a ped bone (cash bundle, phone, note, bomb)
+local function attachActionProp(ped, modelHash, boneId, offX, offY, offZ, rotX, rotY, rotZ)
+    if not ped or ped == 0 or not DoesEntityExist(ped) or not modelHash then return 0 end
+    if not loadModel(modelHash) then return 0 end
+    local p = GetEntityCoords(ped)
+    local obj = CreateObjectNoOffset(modelHash, p.x, p.y, p.z + 0.2, false, false, false)
+    if obj and obj ~= 0 and DoesEntityExist(obj) then
+        SetEntityCollision(obj, false, false)
+        AttachEntityToEntity(
+            obj, ped, GetPedBoneIndex(ped, boneId or 57005),
+            offX or 0.0, offY or 0.0, offZ or 0.0,
+            rotX or 0.0, rotY or 0.0, rotZ or 0.0,
+            true, true, false, true, 1, true
+        )
+    else
+        obj = 0
+    end
+    SetModelAsNoLongerNeeded(modelHash)
+    return obj
+end
+
+local function detachActionProp(obj)
+    if obj and obj ~= 0 and DoesEntityExist(obj) then
+        DetachEntity(obj, true, true)
+        DeleteEntity(obj)
+    end
+end
+
+-- Smoothly turn a ped toward target coords without jarring instant heading snaps
+local function smoothFaceCoord(ped, targetCoords, maxMs)
+    if not ped or ped == 0 or not targetCoords then return end
+    local pPos = GetEntityCoords(ped)
+    local desired = GetHeadingFromVector_2d(targetCoords.x - pPos.x, targetCoords.y - pPos.y)
+    local diff = math.abs(((desired - GetEntityHeading(ped) + 180.0) % 360.0) - 180.0)
+    if diff <= 14.0 then return end
+    TaskTurnPedToFaceCoord(ped, targetCoords.x, targetCoords.y, targetCoords.z, maxMs or 420)
+    local deadline = GetGameTimer() + math.min(maxMs or 420, 420)
+    while GetGameTimer() < deadline do
+        local curDiff = math.abs(((desired - GetEntityHeading(ped) + 180.0) % 360.0) - 180.0)
+        if curDiff <= 12.0 then break end
+        Wait(25)
+    end
+end
+
 local function getStoreState(storeId)
     if not storesState[storeId] then
         storesState[storeId] = {
@@ -241,6 +291,8 @@ local function getStoreState(storeId)
             handsUp          = false,
             clerkState       = 'idle',
             clerkEmptiedTill = false,
+            counterBagReady  = false,
+            npcPersonalities = {},
             shopperStates    = {},
             codeDiscovered   = false,
             knownCode        = nil,
@@ -255,6 +307,9 @@ local function getStoreState(storeId)
     end
     if not storesState[storeId].shopperStates then
         storesState[storeId].shopperStates = {}
+    end
+    if not storesState[storeId].npcPersonalities then
+        storesState[storeId].npcPersonalities = {}
     end
     return storesState[storeId]
 end
@@ -626,12 +681,24 @@ local function removeAllStoreBlips()
     end
 end
 
+local function getStoreInteriorId(cfg, rt)
+    if rt and rt.storeInt and rt.storeInt ~= 0 then
+        return rt.storeInt
+    end
+    if not cfg then return 0 end
+    local id = GetInteriorAtCoords(cfg.center.x, cfg.center.y, cfg.center.z)
+    if rt and id ~= 0 then
+        rt.storeInt = id
+    end
+    return id
+end
+
 -- Front-of-House vs Rear/Back-Office zone check (0.000 ms, exact at ANY rotated 24/7 store!)
-local function getStoreArea(storeId, cfg, ped)
+local function getStoreArea(storeId, cfg, ped, rt)
     cfg = cfg or Config.Stores[storeId]
     if not cfg then return 'outside' end
     ped = ped or PlayerPedId()
-    local storeInt = GetInteriorAtCoords(cfg.center.x, cfg.center.y, cfg.center.z)
+    local storeInt = getStoreInteriorId(cfg, rt or activeStores[storeId])
     if storeInt == 0 or GetInteriorFromEntity(ped) ~= storeInt then
         return 'outside'
     end
@@ -681,6 +748,10 @@ local function clearSafeProps(rt)
         DeleteEntity(rt.safeCashObj)
     end
     rt.safeCashObj = 0
+    if rt.cashBagGemId and GetResourceState('gem_interaction') == 'started' then
+        pcall(function() exports.gem_interaction:Remove(rt.cashBagGemId) end)
+    end
+    rt.cashBagGemId = nil
     if rt.cashBagObj and DoesEntityExist(rt.cashBagObj) then
         DeleteEntity(rt.cashBagObj)
     end
@@ -815,42 +886,97 @@ local function playSafeOpenFx(storeId, safePos)
     end
 end
 
+-- Physical clerk cash bag seated flush on the counter with co-op-friendly [E] Grab Cash Bag prompt!
+-- Player 1 can keep their gun on the clerk while Player 2 snatches the bag (or Player 1 grabs it 1-handed).
+local function syncCounterCashBag(storeId, cfg, rt)
+    if not rt or not cfg then return end
+    local st = getStoreState(storeId)
+    local wantBag = (st.counterBagReady == true) and not st.closed
+
+    if not wantBag then
+        if rt.cashBagGemId and GetResourceState('gem_interaction') == 'started' then
+            pcall(function() exports.gem_interaction:Remove(rt.cashBagGemId) end)
+        end
+        rt.cashBagGemId = nil
+        if rt.cashBagObj and rt.cashBagObj ~= 0 and DoesEntityExist(rt.cashBagObj) then
+            DeleteEntity(rt.cashBagObj)
+        end
+        rt.cashBagObj = 0
+        return
+    end
+
+    if rt.cashBagObj == 0 or not DoesEntityExist(rt.cashBagObj) then
+        local mdl = `prop_poly_bag_01`
+        local origin
+        if rt.firstTillObj ~= 0 and DoesEntityExist(rt.firstTillObj) then
+            origin = GetOffsetFromEntityInWorldCoords(rt.firstTillObj, -0.34, -0.16, 0.35)
+        else
+            local rad = math.rad(cfg.yawDeg or 0.0)
+            origin = vector3(
+                cfg.clerkPos.x + 0.55 * math.cos(rad),
+                cfg.clerkPos.y + 0.55 * math.sin(rad),
+                cfg.clerkPos.z + 0.45
+            )
+        end
+
+        local storeInt = getStoreInteriorId(cfg, rt)
+        local roomKey  = GetRoomKeyFromEntity(PlayerPedId())
+        local bag = placePropFlushOnSurface(mdl, origin.x, origin.y, origin.z + 0.25, origin.z - 0.85, (cfg.yawDeg or 0.0) + 18.0, storeInt, roomKey)
+        if bag ~= 0 then
+            rt.cashBagObj = bag
+        end
+    end
+
+    if rt.cashBagObj ~= 0 and DoesEntityExist(rt.cashBagObj) and not rt.cashBagGemId and GetResourceState('gem_interaction') == 'started' then
+        local bagObj = rt.cashBagObj
+        rt.cashBagGemId = exports.gem_interaction:AddEntity(bagObj, {
+            offset       = vector3(0.0, 0.0, 0.12),
+            viewDist     = 4.2,
+            interactDist = 2.2,
+            priority     = 9,
+            label        = 'Grab Cash Bag',
+            canInteract  = function()
+                local curSt = getStoreState(storeId)
+                return not isBusy and not curSt.closed and curSt.counterBagReady == true
+                    and not isLockedByOther(curSt, 'counter_bag')
+            end,
+            onSelect     = function()
+                runAnimatedAction({
+                    storeId    = storeId,
+                    lockKey    = 'counter_bag',
+                    label      = 'Grabbing Cash Bag...',
+                    faceCoords = DoesEntityExist(bagObj) and GetEntityCoords(bagObj) or cfg.clerkPos,
+                    duration   = 850,
+                    dict       = 'mp_common',
+                    loopAnim   = 'givetake1_a',
+                    flag       = 49, -- Upper-body only: smooth 1-handed counter snatch!
+                    unarm      = false,
+                    allowAim   = false,
+                    prop       = { model = `prop_poly_bag_01`, bone = 57005, ox = 0.14, oy = 0.02, oz = -0.04, rx = 0.0, ry = 90.0, rz = 0.0, delayMs = 280 },
+                    onStart    = function()
+                        playSfx('cash_bag', 0.78)
+                        if DoesEntityExist(bagObj) then
+                            SetEntityVisible(bagObj, false, false)
+                        end
+                    end,
+                    onComplete = function()
+                        TriggerServerEvent('gem_robbery:grabCounterBag', storeId)
+                        PlaySoundFrontend(-1, 'PICK_UP', 'HUD_FRONTEND_DEFAULT_SOUNDSET', true)
+                    end,
+                })
+            end,
+        })
+    end
+end
+
 local function spawnClerkCashBag(storeId, cfg)
     local rt = activeStores[storeId]
     if not rt or not cfg then return end
     playSfx('cash_bag', 0.72)
-
-    if rt.cashBagObj and DoesEntityExist(rt.cashBagObj) then
-        DeleteEntity(rt.cashBagObj)
-        rt.cashBagObj = 0
-    end
-
-    local mdl = `prop_poly_bag_01`
-    local origin
-    if rt.firstTillObj ~= 0 and DoesEntityExist(rt.firstTillObj) then
-        origin = GetOffsetFromEntityInWorldCoords(rt.firstTillObj, -0.35, -0.18, 0.35)
-    else
-        local rad = math.rad(cfg.yawDeg or 0.0)
-        origin = vector3(
-            cfg.clerkPos.x + 0.55 * math.cos(rad),
-            cfg.clerkPos.y + 0.55 * math.sin(rad),
-            cfg.clerkPos.z + 0.45
-        )
-    end
-
-    local storeInt = GetInteriorAtCoords(cfg.center.x, cfg.center.y, cfg.center.z)
-    local roomKey  = GetRoomKeyFromEntity(PlayerPedId())
-    local bag = placePropFlushOnSurface(mdl, origin.x, origin.y, origin.z + 0.25, origin.z - 0.8, 0.0, storeInt, roomKey)
-    if bag ~= 0 then
-        rt.cashBagObj = bag
-        SetTimeout(4500, function()
-            if bag and DoesEntityExist(bag) then DeleteEntity(bag) end
-            if rt.cashBagObj == bag then rt.cashBagObj = 0 end
-        end)
-    end
+    syncCounterCashBag(storeId, cfg, rt)
 end
 
--- Cleanly face the cash register from the player's current open-floor side
+-- Cleanly step into & face the cash register from the player's current open-floor side
 -- (NEVER teleports ped coords into the counter mesh — zero ceiling clipping!)
 local function alignPedToTill(tillObj)
     local ped = PlayerPedId()
@@ -863,12 +989,12 @@ local function alignPedToTill(tillObj)
     local dist2d  = math.sqrt(dx * dx + dy * dy)
     local faceHdg = GetHeadingFromVector_2d(tillPos.x - pPos.x, tillPos.y - pPos.y)
 
-    if dist2d > 1.20 and dist2d < 2.6 then
+    if dist2d > 1.08 and dist2d < 2.6 then
         local inv = 1.0 / dist2d
-        local standX = tillPos.x + dx * inv * 0.88
-        local standY = tillPos.y + dy * inv * 0.88
-        TaskGoStraightToCoord(ped, standX, standY, pPos.z, 1.2, 750, faceHdg, 0.08)
-        local timeout = GetGameTimer() + 750
+        local standX = tillPos.x + dx * inv * 0.86
+        local standY = tillPos.y + dy * inv * 0.86
+        TaskGoStraightToCoord(ped, standX, standY, pPos.z, 1.25, 650, faceHdg, 0.08)
+        local timeout = GetGameTimer() + 650
         while GetGameTimer() < timeout do
             local cur = GetEntityCoords(ped)
             local rem = math.sqrt((cur.x - standX) ^ 2 + (cur.y - standY) ^ 2)
@@ -877,10 +1003,7 @@ local function alignPedToTill(tillObj)
         end
     end
 
-    TaskTurnPedToFaceCoord(ped, tillPos.x, tillPos.y, tillPos.z, 400)
-    Wait(220)
-    local finalPos = GetEntityCoords(ped)
-    SetEntityHeading(ped, GetHeadingFromVector_2d(tillPos.x - finalPos.x, tillPos.y - finalPos.y))
+    smoothFaceCoord(ped, tillPos, 380)
 end
 
 local function runAnimatedAction(opts)
@@ -913,10 +1036,10 @@ local function runAnimatedAction(opts)
             ClearPedTasks(ped)
         end
         if not opts.preservePos and opts.faceCoords then
-            local pPos = GetEntityCoords(ped)
-            local hdg = GetHeadingFromVector_2d(opts.faceCoords.x - pPos.x, opts.faceCoords.y - pPos.y)
-            SetEntityHeading(ped, hdg)
+            smoothFaceCoord(ped, opts.faceCoords, 380)
         end
+
+        setPedMood(ped, opts.mood or 'effort_1')
 
         local okDict = opts.dict and loadAnimDict(opts.dict) or false
         local flag = opts.flag or 1
@@ -925,6 +1048,28 @@ local function runAnimatedAction(opts)
         local inLoopPhase = false
         local currentLoopAnim = opts.loopAnim
         local nextSwapAt = opts.altLoopAnim and (GetGameTimer() + 1600) or 0
+        local handProp = 0
+
+        local function spawnHandPropNow()
+            if handProp == 0 and opts.prop and opts.prop.model then
+                local pr = opts.prop
+                handProp = attachActionProp(ped, pr.model, pr.bone, pr.ox, pr.oy, pr.oz, pr.rx, pr.ry, pr.rz)
+            end
+        end
+
+        if opts.prop and not opts.prop.delayMs then
+            spawnHandPropNow()
+        elseif opts.prop and opts.prop.delayMs then
+            SetTimeout(opts.prop.delayMs, function()
+                if running and not cancelled then
+                    spawnHandPropNow()
+                end
+            end)
+        end
+
+        if opts.onStart then
+            opts.onStart()
+        end
 
         CreateThread(function()
             while running do
@@ -972,6 +1117,10 @@ local function runAnimatedAction(opts)
             end
         end
 
+        if not cancelled and not IsEntityDead(ped) and opts.onEnterDone then
+            opts.onEnterDone()
+        end
+
         local completed = not cancelled and not IsEntityDead(ped)
         if completed then
             inLoopPhase = true
@@ -981,10 +1130,15 @@ local function runAnimatedAction(opts)
 
             local dur = opts.duration or 3000
             local endAt = GetGameTimer() + dur
+            local nextTickAt = opts.loopSfx and (GetGameTimer() + (opts.loopSfx.intervalMs or 900)) or 0
             while GetGameTimer() < endAt do
                 if cancelled or IsEntityDead(ped) then
                     completed = false
                     break
+                end
+                if opts.loopSfx and GetGameTimer() >= nextTickAt then
+                    nextTickAt = GetGameTimer() + (opts.loopSfx.intervalMs or 900)
+                    playSfx(opts.loopSfx.name, opts.loopSfx.vol or 0.55)
                 end
                 Wait(25)
             end
@@ -1000,6 +1154,8 @@ local function runAnimatedAction(opts)
         end
 
         running = false
+        detachActionProp(handProp)
+        setPedMood(ped, 'mood_normal_1')
         if opts.dict then
             ClearPedTasks(ped)
         end
@@ -1009,8 +1165,11 @@ local function runAnimatedAction(opts)
         isBusy = false
         if completed and opts.onComplete then
             opts.onComplete()
-        elseif opts.storeId and opts.lockKey then
-            TriggerServerEvent('gem_robbery:releaseLock', opts.storeId, opts.lockKey)
+        else
+            if opts.onCancel then opts.onCancel() end
+            if opts.storeId and opts.lockKey then
+                TriggerServerEvent('gem_robbery:releaseLock', opts.storeId, opts.lockKey)
+            end
         end
     end)
 end
@@ -1192,10 +1351,21 @@ local function syncClosedStoreGuard(storeId, cfg, rt)
     SetModelAsNoLongerNeeded(mdl)
 end
 
-local function applyFrontDoorsClosure(storeId, cfg, rt)
+local function applyFrontDoorsClosure(storeId, cfg, rt, force)
     if not rt then return end
     local st = getStoreState(storeId)
     local closed = (st.closed == true)
+    local doorCount = #(rt.frontDoors or {})
+
+    -- Avoid redundant CObject scans & door state writes when nothing changed (0.00ms near closed stores!)
+    if not force and rt.appliedClosedState == closed and rt.appliedDoorCount == doorCount then
+        if closed then
+            syncClosedStoreGuard(storeId, cfg, rt)
+        end
+        return
+    end
+    rt.appliedClosedState = closed
+    rt.appliedDoorCount   = doorCount
 
     if closed then
         repairStoreDoors(cfg, rt)
@@ -1324,12 +1494,48 @@ local function playSpeechSafe(ped, speechName)
     end
 end
 
-local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, rt)
+local function getPersonalityDelays(st, npcKey)
+    local trait = st and st.npcPersonalities and st.npcPersonalities[npcKey] or 'nervous'
+    local pCfg = Config.NpcPersonalities and Config.NpcPersonalities[trait]
+    local lo = (pCfg and pCfg.reactionMin) or 220
+    local hi = (pCfg and pCfg.reactionMax) or 520
+    return math.random(lo, hi), trait
+end
+
+local function applySingleNpcVisual(storeId, ped, state, lastState, isClerk, staggerIdx, rt)
     if ped == 0 or not DoesEntityExist(ped) or IsEntityDead(ped) then return state end
     local isOwner = NetworkHasControlOfEntity(ped)
+    local npcKey  = isClerk and 'clerk' or ('shopper_' .. tostring(staggerIdx or 1))
+    local st      = getStoreState(storeId)
+    local bar     = storeBars[storeId] and storeBars[storeId][npcKey] or nil
 
+    -- Diegetic low-nerve telegraphing: when bar < 35% and nobody is aiming, NPC visibly glances/fidgets before acting!
     if state == lastState then
-        if isOwner and state == 'tied' then
+        if state == 'hands_up' or state == 'scared' then
+            local isLow = bar and bar.low == true
+            local wasLow = rt and rt.npcLowTelegraph and rt.npcLowTelegraph[npcKey] == true
+            if isLow and not wasLow then
+                if rt then
+                    rt.npcLowTelegraph = rt.npcLowTelegraph or {}
+                    rt.npcLowTelegraph[npcKey] = true
+                end
+                setPedMood(ped, 'shocked_1')
+                if isOwner and isClerk and loadAnimDict('mp_am_hold_up') then
+                    TaskPlayAnim(ped, 'mp_am_hold_up', 'cower_loop', 3.0, -3.0, -1, 49, 0.0, false, false, false)
+                end
+                playSpeechSafe(ped, 'GENERIC_SHOCKED_MED')
+            elseif not isLow and wasLow then
+                if rt and rt.npcLowTelegraph then rt.npcLowTelegraph[npcKey] = false end
+                setPedMood(ped, 'mood_stressed_1')
+                if isOwner and isClerk and state == 'hands_up' and loadAnimDict('mp_am_hold_up') then
+                    TaskPlayAnim(ped, 'mp_am_hold_up', 'handsup_base', 3.0, -3.0, -1, 49, 0.0, false, false, false)
+                end
+            end
+            -- Subtle head-tracking when aimed at so NPCs stay locked on the robber's gun
+            if bar and bar.aimed == true then
+                TaskLookAtEntity(ped, PlayerPedId(), 1200, 2048, 3)
+            end
+        elseif isOwner and state == 'tied' then
             if not IsEntityPlayingAnim(ped, 'random@arrests', 'kneeling_arrest_idle', 3) then
                 if loadAnimDict('random@arrests') then
                     TaskPlayAnim(ped, 'random@arrests', 'kneeling_arrest_idle', 4.0, -4.0, -1, 1, 0.0, false, false, false)
@@ -1337,6 +1543,19 @@ local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, 
             end
         end
         return state
+    end
+
+    if rt and rt.npcLowTelegraph then
+        rt.npcLowTelegraph[npcKey] = false
+    end
+
+    -- Apply facial mood rigging across ALL clients (purely visual, zero network conflict!)
+    if state == 'hands_up' or state == 'scared' or state == 'calling_911' or state == 'reported' or state == 'tied' or state == 'fleeing' then
+        setPedMood(ped, state == 'scared' and 'shocked_1' or 'mood_stressed_1')
+    elseif state == 'confronting' or state == 'armed' or state == 'hero' then
+        setPedMood(ped, 'mood_angry_1')
+    elseif state == 'idle' then
+        setPedMood(ped, 'mood_normal_1')
     end
 
     -- Non-owners only trigger local voice cues; ONLY the OneSync entity owner drives movement/anim tasks
@@ -1357,17 +1576,19 @@ local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, 
     end
 
     if state == 'hands_up' then
-        local delayMs = (lastState == 'idle' or lastState == nil) and ((staggerIdx or 0) * 180 + math.random(120, 260)) or 0
+        local baseDelay, trait = getPersonalityDelays(st, npcKey)
+        local delayMs = (lastState == 'idle' or lastState == nil) and (baseDelay + (staggerIdx or 0) * 140) or 0
         CreateThread(function()
             if delayMs > 0 then Wait(delayMs) end
             if not DoesEntityExist(ped) or IsEntityDead(ped) or not NetworkHasControlOfEntity(ped) then return end
             FreezeEntityPosition(ped, false)
             ClearPedTasks(ped)
-            TaskTurnPedToFaceEntity(ped, PlayerPedId(), 600)
+            TaskTurnPedToFaceEntity(ped, PlayerPedId(), 550)
+            TaskLookAtEntity(ped, PlayerPedId(), 5000, 2048, 3)
             if isClerk then
                 if loadAnimDict('mp_am_hold_up') then
                     TaskPlayAnim(ped, 'mp_am_hold_up', 'handsup_enter', 4.0, -4.0, 750, 48, 0.0, false, false, false)
-                    Wait(600)
+                    Wait(580)
                     if DoesEntityExist(ped) and not IsEntityDead(ped) and NetworkHasControlOfEntity(ped) then
                         TaskPlayAnim(ped, 'mp_am_hold_up', 'handsup_base', 4.0, -4.0, -1, 49, 0.0, false, false, false)
                     end
@@ -1375,7 +1596,7 @@ local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, 
                     TaskHandsUp(ped, -1, PlayerPedId(), -1, false)
                 end
             else
-                local cower = ((staggerIdx or 0) % 2 == 1)
+                local cower = (trait == 'timid') or (((staggerIdx or 0) % 2 == 1) and trait ~= 'stubborn')
                 if cower and loadAnimDict('amb@code_human_cower@male@react_cowering') then
                     TaskPlayAnim(ped, 'amb@code_human_cower@male@react_cowering', 'base_back_left', 4.0, -4.0, -1, 49, 0.0, false, false, false)
                 elseif loadAnimDict('random@mugging3') then
@@ -1389,15 +1610,21 @@ local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, 
             end
         end)
     elseif state == 'scared' and isClerk then
-        FreezeEntityPosition(ped, false)
-        ClearPedTasks(ped)
-        TaskTurnPedToFaceEntity(ped, PlayerPedId(), 600)
-        if loadAnimDict('mp_am_hold_up') then
-            TaskPlayAnim(ped, 'mp_am_hold_up', 'cower_loop', 4.0, -4.0, -1, 49, 0.0, false, false, false)
-        elseif loadAnimDict('amb@code_human_cower@male@react_cowering') then
-            TaskPlayAnim(ped, 'amb@code_human_cower@male@react_cowering', 'base_back_left', 4.0, -4.0, -1, 49, 0.0, false, false, false)
-        end
-        playSpeechSafe(ped, 'GENERIC_FRIGHTENED_MED')
+        local delayMs = (lastState == 'idle' or lastState == nil) and getPersonalityDelays(st, npcKey) or 0
+        CreateThread(function()
+            if delayMs > 0 then Wait(delayMs) end
+            if not DoesEntityExist(ped) or IsEntityDead(ped) or not NetworkHasControlOfEntity(ped) then return end
+            FreezeEntityPosition(ped, false)
+            ClearPedTasks(ped)
+            TaskTurnPedToFaceEntity(ped, PlayerPedId(), 550)
+            TaskLookAtEntity(ped, PlayerPedId(), 4000, 2048, 3)
+            if loadAnimDict('mp_am_hold_up') then
+                TaskPlayAnim(ped, 'mp_am_hold_up', 'cower_loop', 4.0, -4.0, -1, 49, 0.0, false, false, false)
+            elseif loadAnimDict('amb@code_human_cower@male@react_cowering') then
+                TaskPlayAnim(ped, 'amb@code_human_cower@male@react_cowering', 'base_back_left', 4.0, -4.0, -1, 49, 0.0, false, false, false)
+            end
+            playSpeechSafe(ped, 'GENERIC_FRIGHTENED_MED')
+        end)
     elseif state == 'confronting' and isClerk then
         FreezeEntityPosition(ped, false)
         ClearPedTasks(ped)
@@ -1413,12 +1640,23 @@ local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, 
         playSpeechSafe(ped, 'GENERIC_FRIGHTENED_HIGH')
         TaskUseMobilePhoneTimed(ped, 4500)
     elseif state == 'tied' then
-        ClearPedTasksImmediately(ped)
-        if loadAnimDict('random@arrests') then
-            TaskPlayAnim(ped, 'random@arrests', 'kneeling_arrest_idle', 8.0, -8.0, -1, 1, 0.0, false, false, false)
-        end
-        TaskLookAtEntity(ped, PlayerPedId(), 5000, 2048, 3)
-        FreezeEntityPosition(ped, true)
+        -- Smooth knee-drop transition instead of abrupt ClearPedTasksImmediately snap!
+        CreateThread(function()
+            if not DoesEntityExist(ped) or IsEntityDead(ped) or not NetworkHasControlOfEntity(ped) then return end
+            FreezeEntityPosition(ped, false)
+            ClearPedTasks(ped)
+            if loadAnimDict('random@arrests') then
+                TaskPlayAnim(ped, 'random@arrests', 'idle_2_hands_up', 4.0, -4.0, 950, 2, 0.0, false, false, false)
+                Wait(750)
+                if DoesEntityExist(ped) and not IsEntityDead(ped) and NetworkHasControlOfEntity(ped) then
+                    TaskPlayAnim(ped, 'random@arrests', 'kneeling_arrest_idle', 4.0, -4.0, -1, 1, 0.0, false, false, false)
+                end
+            end
+            if DoesEntityExist(ped) and not IsEntityDead(ped) then
+                TaskLookAtEntity(ped, PlayerPedId(), 5000, 2048, 3)
+                FreezeEntityPosition(ped, true)
+            end
+        end)
     elseif state == 'armed' and isClerk then
         FreezeEntityPosition(ped, false)
         ClearPedTasks(ped)
@@ -1447,6 +1685,7 @@ local function applySingleNpcVisual(ped, state, lastState, isClerk, staggerIdx, 
     elseif state == 'calling_911' then
         FreezeEntityPosition(ped, false)
         ClearPedTasks(ped)
+        TaskLookAtEntity(ped, PlayerPedId(), 2500, 2048, 3)
         playSpeechSafe(ped, 'GENERIC_FRIGHTENED_HIGH')
         TaskUseMobilePhoneTimed(ped, Config.WitnessCallDurationMs or 6000)
     elseif state == 'reported' then
@@ -1470,14 +1709,14 @@ local function applyNpcCrowdState(storeId, cfg, rt)
     local clerk = resolveNetPed(netInfo.clerkNet)
     if clerk ~= 0 then
         local cState = st.clerkState or (st.handsUp and 'hands_up' or 'idle')
-        rt.appliedClerkState = applySingleNpcVisual(clerk, cState, rt.appliedClerkState, true, 0, rt)
+        rt.appliedClerkState = applySingleNpcVisual(storeId, clerk, cState, rt.appliedClerkState, true, 0, rt)
     end
 
     for idx, sNet in pairs(netInfo.shoppers or {}) do
         local sp = resolveNetPed(sNet)
         if sp ~= 0 then
             local sState = st.shopperStates[idx] or (st.handsUp and 'hands_up' or 'idle')
-            rt.appliedShopperStates[idx] = applySingleNpcVisual(sp, sState, rt.appliedShopperStates[idx], false, idx, rt)
+            rt.appliedShopperStates[idx] = applySingleNpcVisual(storeId, sp, sState, rt.appliedShopperStates[idx], false, idx, rt)
         end
     end
 end
@@ -1636,7 +1875,17 @@ local function registerNpcWalletInteractions(storeId, rt)
                 loopAnim   = 'givetake1_a',
                 flag       = 49,
                 unarm      = false,
+                prop       = { model = `prop_anim_cash_note`, bone = 57005, ox = 0.10, oy = 0.02, oz = 0.0, rx = 0.0, ry = 0.0, rz = 0.0, delayMs = 420 },
+                onStart    = function()
+                    if DoesEntityExist(clerk) and not IsEntityDead(clerk) and NetworkHasControlOfEntity(clerk) then
+                        local stCur = getStoreState(storeId)
+                        if stCur.clerkState ~= 'tied' and loadAnimDict('mp_common') then
+                            TaskPlayAnim(clerk, 'mp_common', 'givetake1_b', 4.0, -4.0, 1200, 48, 0.0, false, false, false)
+                        end
+                    end
+                end,
                 onComplete = function()
+                    playSfx('cash_bag', 0.50)
                     TriggerServerEvent('gem_robbery:takeWallet', storeId, 'clerk')
                 end,
             })
@@ -1652,6 +1901,13 @@ local function registerNpcWalletInteractions(storeId, rt)
                 dict       = nil,
                 unarm      = false,
                 allowAim   = true,
+                onStart    = function()
+                    if DoesEntityExist(clerk) and not IsEntityDead(clerk) then
+                        setPedMood(clerk, 'shocked_1')
+                        TaskLookAtEntity(clerk, PlayerPedId(), 2500, 2048, 3)
+                        playSpeechSafe(clerk, 'GENERIC_FRIGHTENED_HIGH')
+                    end
+                end,
                 onComplete = function()
                     TriggerServerEvent('gem_robbery:demandSafeCode', storeId)
                 end,
@@ -1675,23 +1931,44 @@ local function registerNpcWalletInteractions(storeId, rt)
                 if clerkCanTill() then
                     local preferredKey = getFirstUnlootedRegisterKey(getStoreState(storeId))
                     if not preferredKey then return end
+                    local clerkBagProp = 0
+                    local tillDur = Config.HoldTimes.clerkTill or 3600
                     runAnimatedAction({
                         storeId    = storeId,
                         lockKey    = 'clerk_till',
                         label      = 'Pressuring Clerk...',
                         faceCoords = GetEntityCoords(clerk),
-                        duration   = Config.HoldTimes.clerkTill or 3600,
+                        duration   = tillDur,
                         dict       = nil,
                         unarm      = false,
                         allowAim   = true,
                         beforeAnim = function()
-                            if NetworkHasControlOfEntity(clerk) and loadAnimDict('mp_am_hold_up') then
-                                TaskPlayAnim(clerk, 'mp_am_hold_up', 'holdup_victim_20s', 4.0, -4.0, Config.HoldTimes.clerkTill or 3600, 1, 0.0, false, false, false)
+                            if DoesEntityExist(clerk) and not IsEntityDead(clerk) then
+                                setPedMood(clerk, 'shocked_1')
+                                playSpeechSafe(clerk, 'SHOP_GIVE_CASH')
+                                if NetworkHasControlOfEntity(clerk) and loadAnimDict('mp_am_hold_up') then
+                                    TaskPlayAnim(clerk, 'mp_am_hold_up', 'holdup_victim_20s', 4.0, -4.0, tillDur + 300, 1, 0.0, false, false, false)
+                                end
+                                -- Mid-animation: clerk pulls out & fills a physical cash bag before placing it on counter!
+                                SetTimeout(math.floor(tillDur * 0.45), function()
+                                    if isBusy and DoesEntityExist(clerk) and not IsEntityDead(clerk) then
+                                        playSfx('cash_bag', 0.48)
+                                        clerkBagProp = attachActionProp(clerk, `prop_poly_bag_01`, 57005, 0.14, 0.02, -0.04, 0.0, 90.0, 0.0)
+                                    end
+                                end)
                             end
                         end,
+                        onCancel   = function()
+                            detachActionProp(clerkBagProp)
+                            clerkBagProp = 0
+                        end,
                         onComplete = function()
+                            detachActionProp(clerkBagProp)
+                            clerkBagProp = 0
+                            if DoesEntityExist(clerk) and not IsEntityDead(clerk) and NetworkHasControlOfEntity(clerk) and loadAnimDict('mp_am_hold_up') then
+                                TaskPlayAnim(clerk, 'mp_am_hold_up', 'handsup_base', 4.0, -4.0, -1, 49, 0.0, false, false, false)
+                            end
                             TriggerServerEvent('gem_robbery:clerkEmptyTill', storeId, preferredKey)
-                            PlaySoundFrontend(-1, 'PICK_UP', 'HUD_FRONTEND_DEFAULT_SOUNDSET', true)
                         end,
                     })
                 elseif clerkCanCode() then
@@ -1751,6 +2028,33 @@ local function registerNpcWalletInteractions(storeId, rt)
                     and (ss == 'hands_up' or ss == 'tied') and not st.walletsLooted[key]
             end
 
+            local function doTakeWitnessWallet()
+                runAnimatedAction({
+                    storeId    = storeId,
+                    lockKey    = walLockKey,
+                    label      = 'Taking Wallet...',
+                    faceCoords = GetEntityCoords(npc),
+                    duration   = Config.HoldTimes.wallet,
+                    dict       = 'mp_common',
+                    loopAnim   = 'givetake1_a',
+                    flag       = 49,
+                    unarm      = false,
+                    prop       = { model = `prop_anim_cash_note`, bone = 57005, ox = 0.10, oy = 0.02, oz = 0.0, rx = 0.0, ry = 0.0, rz = 0.0, delayMs = 420 },
+                    onStart    = function()
+                        if DoesEntityExist(npc) and not IsEntityDead(npc) and NetworkHasControlOfEntity(npc) then
+                            local ssNow = getStoreState(storeId).shopperStates[shopperIdx]
+                            if ssNow ~= 'tied' and loadAnimDict('mp_common') then
+                                TaskPlayAnim(npc, 'mp_common', 'givetake1_b', 4.0, -4.0, 1200, 48, 0.0, false, false, false)
+                            end
+                        end
+                    end,
+                    onComplete = function()
+                        playSfx('cash_bag', 0.50)
+                        TriggerServerEvent('gem_robbery:takeWallet', storeId, key)
+                    end,
+                })
+            end
+
             local id = exports.gem_interaction:AddBone(npc, 'SKEL_Spine3', {
                 viewDist     = 4.6,
                 interactDist = 2.2,
@@ -1780,20 +2084,7 @@ local function registerNpcWalletInteractions(storeId, rt)
                             end,
                         })
                     elseif canTakeWallet() then
-                        runAnimatedAction({
-                            storeId    = storeId,
-                            lockKey    = walLockKey,
-                            label      = 'Taking Wallet...',
-                            faceCoords = GetEntityCoords(npc),
-                            duration   = Config.HoldTimes.wallet,
-                            dict       = 'mp_common',
-                            loopAnim   = 'givetake1_a',
-                            flag       = 49,
-                            unarm      = false,
-                            onComplete = function()
-                                TriggerServerEvent('gem_robbery:takeWallet', storeId, key)
-                            end,
-                        })
+                        doTakeWitnessWallet()
                     end
                 end,
                 secondary    = {
@@ -1802,22 +2093,7 @@ local function registerNpcWalletInteractions(storeId, rt)
                     canInteract = function()
                         return canTieWitness() and canTakeWallet()
                     end,
-                    onSelect    = function()
-                        runAnimatedAction({
-                            storeId    = storeId,
-                            lockKey    = walLockKey,
-                            label      = 'Taking Wallet...',
-                            faceCoords = GetEntityCoords(npc),
-                            duration   = Config.HoldTimes.wallet,
-                            dict       = 'mp_common',
-                            loopAnim   = 'givetake1_a',
-                            flag       = 49,
-                            unarm      = false,
-                            onComplete = function()
-                                TriggerServerEvent('gem_robbery:takeWallet', storeId, key)
-                            end,
-                        })
-                    end,
+                    onSelect    = doTakeWitnessWallet,
                 },
             })
             trackGemId(rt, id, true)
@@ -1898,13 +2174,34 @@ local function registerStoreInteractions(storeId, cfg, rt)
                     faceCoords  = regPos,
                     preservePos = true,
                     beforeAnim  = function() alignPedToTill(regObj) end,
-                    duration    = Config.HoldTimes.register,
+                    enterAnim   = 'enter',
+                    enterMs     = 550,
+                    onEnterDone = function()
+                        -- Pop the register drawer right as the player hits the latch!
+                        PlaySoundFromCoord(-1, 'Cash_Register_Open', regPos.x, regPos.y, regPos.z, 'HUD_FRONTEND_DEFAULT_SOUNDSET', false, 8.0, false)
+                        if not rt.swappedTills[regKey] then
+                            CreateModelSwap(regPos.x, regPos.y, regPos.z, 0.45, `prop_till_01`, `prop_till_01_dam`, false)
+                            rt.swappedTills[regKey] = regPos
+                        end
+                    end,
+                    duration    = math.max(1800, (Config.HoldTimes.register or 3800) - 900),
                     dict        = 'oddjobs@shop_robbery@rob_till',
                     loopAnim    = 'loop',
+                    exitAnim    = 'exit',
+                    exitMs      = 550,
                     flag        = 49,
                     unarm       = true,
+                    prop        = { model = `prop_anim_cash_pile_01`, bone = 57005, ox = 0.11, oy = 0.03, oz = -0.02, rx = 20.0, ry = 85.0, rz = 0.0, delayMs = 620 },
+                    loopSfx     = { name = 'cash_bag', vol = 0.42, intervalMs = 1050 },
+                    onCancel    = function()
+                        local stNow = getStoreState(storeId)
+                        if not stNow.registersLooted[regKey] and rt.swappedTills[regKey] then
+                            RemoveModelSwap(regPos.x, regPos.y, regPos.z, 0.45, `prop_till_01`, `prop_till_01_dam`, false)
+                            rt.swappedTills[regKey] = nil
+                        end
+                    end,
                     onComplete  = function()
-                        playSfx('cash_bag', 0.65)
+                        playSfx('cash_bag', 0.72)
                         TriggerServerEvent('gem_robbery:lootRegister', storeId, regKey)
                         PlaySoundFrontend(-1, 'PICK_UP', 'HUD_FRONTEND_DEFAULT_SOUNDSET', true)
                     end,
@@ -1951,10 +2248,10 @@ local function registerStoreInteractions(storeId, cfg, rt)
                 end
 
                 ClearPedTasks(ped)
-                local pPos = GetEntityCoords(ped)
                 local targetPos = rt.alarmPos or cfg.alarmPos
-                local hdg = GetHeadingFromVector_2d(targetPos.x - pPos.x, targetPos.y - pPos.y)
-                SetEntityHeading(ped, hdg)
+                smoothFaceCoord(ped, targetPos, 360)
+                setPedMood(ped, 'effort_1')
+                local hackProp = attachActionProp(ped, `prop_npc_phone_02`, 18905, 0.14, 0.03, 0.02, -90.0, 0.0, 20.0)
 
                 if loadAnimDict('anim@heists@ornate_bank@hack') then
                     TaskPlayAnim(ped, 'anim@heists@ornate_bank@hack', 'hack_loop', 4.0, -4.0, -1, 1, 0.0, false, false, false)
@@ -1975,6 +2272,8 @@ local function registerStoreInteractions(storeId, cfg, rt)
                     Wait(Config.HoldTimes.alarm)
                 end
 
+                detachActionProp(hackProp)
+                setPedMood(ped, 'mood_normal_1')
                 ClearPedTasks(ped)
                 if shouldUnarm and prevWeapon and prevWeapon ~= `WEAPON_UNARMED` and HasPedGotWeapon(ped, prevWeapon, false) then
                     SetCurrentPedWeapon(ped, prevWeapon, true)
@@ -2026,6 +2325,8 @@ local function registerStoreInteractions(storeId, cfg, rt)
                     loopAnim   = 'hack_loop',
                     flag       = 1,
                     unarm      = true,
+                    prop       = { model = `prop_npc_phone_02`, bone = 18905, ox = 0.14, oy = 0.03, oz = 0.02, rx = -90.0, ry = 0.0, rz = 20.0 },
+                    loopSfx    = { name = 'keypad_beep', vol = 0.36, intervalMs = 680 },
                     onComplete = function()
                         TriggerServerEvent('gem_robbery:wipeDvr', storeId)
                         if GetResourceState('gem_police') == 'started' then
@@ -2087,16 +2388,28 @@ local function registerStoreInteractions(storeId, cfg, rt)
                         end,
                         onSelect     = function()
                             playSfx('paper', 0.65)
+                            -- Natural waist/counter-height paper pickup & read (replaces floor-crouching pickup_low!)
                             runAnimatedAction({
                                 storeId    = storeId,
                                 lockKey    = 'note:' .. spotIdx,
                                 label      = 'Inspecting Note...',
                                 faceCoords = placedPos,
                                 duration   = Config.HoldTimes.searchClue or 1500,
-                                dict       = 'pickup_object',
-                                loopAnim   = 'pickup_low',
-                                flag       = 1,
+                                dict       = 'mp_common',
+                                loopAnim   = 'givetake1_a',
+                                flag       = 49,
                                 unarm      = true,
+                                prop       = { model = noteModel, bone = 57005, ox = 0.12, oy = 0.03, oz = -0.02, rx = -35.0, ry = 15.0, rz = 10.0, delayMs = 260 },
+                                onStart    = function()
+                                    if DoesEntityExist(noteObj) then
+                                        SetEntityVisible(noteObj, false, false)
+                                    end
+                                end,
+                                onCancel   = function()
+                                    if DoesEntityExist(noteObj) then
+                                        SetEntityVisible(noteObj, true, false)
+                                    end
+                                end,
                                 onComplete = function()
                                     TriggerServerEvent('gem_robbery:searchCodeSpot', storeId, spotIdx)
                                 end,
@@ -2146,22 +2459,36 @@ local function registerStoreInteractions(storeId, cfg, rt)
             local st = getStoreState(storeId)
             local targetPos = rt.safePos or cfg.safePos
 
-            -- Stage 2: Safe is already open -> Grab Cash inside!
+            -- Stage 2: Safe is already open -> Grab Cash inside with physical cash bundle in hand!
             if (st.safeState == 'open' or (st.safeCracked and not st.safeLooted)) and not st.safeLooted then
-                local grabDict = loadAnimDict('anim@heists@ornate_bank@grab_cash') and 'anim@heists@ornate_bank@grab_cash' or 'pickup_object'
-                local grabClip = (grabDict == 'anim@heists@ornate_bank@grab_cash') and 'grab' or 'pickup_low'
+                local grabDict = loadAnimDict('anim@heists@ornate_bank@grab_cash') and 'anim@heists@ornate_bank@grab_cash' or 'mp_common'
+                local grabClip = (grabDict == 'anim@heists@ornate_bank@grab_cash') and 'grab' or 'givetake1_a'
                 runAnimatedAction({
                     storeId    = storeId,
                     lockKey    = 'safe_cash',
                     label      = 'Grabbing Cash...',
                     faceCoords = targetPos,
-                    duration   = 1800,
+                    duration   = 1850,
                     dict       = grabDict,
                     loopAnim   = grabClip,
                     flag       = 1,
                     unarm      = true,
+                    prop       = { model = `prop_anim_cash_pile_02`, bone = 57005, ox = 0.12, oy = 0.03, oz = -0.02, rx = 15.0, ry = 85.0, rz = 0.0, delayMs = 520 },
+                    loopSfx    = { name = 'cash_bag', vol = 0.55, intervalMs = 780 },
+                    onStart    = function()
+                        SetTimeout(550, function()
+                            if isBusy and rt.safeCashObj and rt.safeCashObj ~= 0 and DoesEntityExist(rt.safeCashObj) then
+                                SetEntityVisible(rt.safeCashObj, false, false)
+                            end
+                        end)
+                    end,
+                    onCancel   = function()
+                        if rt.safeCashObj and rt.safeCashObj ~= 0 and DoesEntityExist(rt.safeCashObj) then
+                            SetEntityVisible(rt.safeCashObj, true, false)
+                        end
+                    end,
                     onComplete = function()
-                        playSfx('cash_bag', 0.78)
+                        playSfx('cash_bag', 0.80)
                         TriggerServerEvent('gem_robbery:grabSafeCash', storeId)
                         PlaySoundFrontend(-1, 'PICK_UP', 'HUD_FRONTEND_DEFAULT_SOUNDSET', true)
                     end,
@@ -2214,19 +2541,18 @@ local function registerStoreInteractions(storeId, cfg, rt)
                     end
                 end)
 
+                -- Play dial turn first; door-open reaction plays ONLY after server confirms right vs wrong code!
                 runAnimatedAction({
                     storeId     = storeId,
                     lockKey     = 'safe',
                     label       = 'Entering Safe Code...',
                     faceCoords  = targetPos,
-                    duration    = Config.HoldTimes.safe,
+                    duration    = math.max(2400, (Config.HoldTimes.safe or 5200) - 1100),
                     dict        = 'mini@safe_cracking',
                     enterAnim   = 'idle_base',
-                    enterMs     = 500,
+                    enterMs     = 450,
                     loopAnim    = 'dial_turn_clock_normal',
                     altLoopAnim = 'dial_turn_anti_normal',
-                    exitAnim    = 'door_open_succeed_stand',
-                    exitMs      = 1100,
                     flag        = 1,
                     unarm       = true,
                     onComplete  = function()
@@ -2257,6 +2583,7 @@ local function registerStoreInteractions(storeId, cfg, rt)
                     loopAnim   = 'thermal_charge',
                     flag       = 1,
                     unarm      = true,
+                    prop       = { model = `prop_bomb_01_s`, bone = 57005, ox = 0.14, oy = 0.04, oz = -0.02, rx = 0.0, ry = 90.0, rz = 0.0 },
                     onComplete = function()
                         TriggerServerEvent('gem_robbery:plantStickyBomb', storeId)
                     end,
@@ -2275,7 +2602,8 @@ local function registerStoreInteractions(storeId, cfg, rt)
     syncRegisterSwaps(storeId, rt)
     syncNoteProps(storeId, rt)
     syncSafeCashProp(storeId, rt)
-    applyFrontDoorsClosure(storeId, cfg, rt)
+    syncCounterCashBag(storeId, cfg, rt)
+    applyFrontDoorsClosure(storeId, cfg, rt, true)
     registerNpcWalletInteractions(storeId, rt)
 end
 
@@ -2330,6 +2658,12 @@ local function setupStore(storeId, cfg)
         safePos              = cfg.safePos,
         safeCashObj          = 0,
         cashBagObj           = 0,
+        cashBagGemId         = nil,
+        storeInt             = 0,
+        appliedClosedState   = nil,
+        appliedDoorCount     = -1,
+        npcLowTelegraph      = {},
+        lastNpcLifeAt        = 0,
         lastCamScanAt        = 0,
         lastGearPollAt       = 0,
         lastAimSyncAt        = 0,
@@ -2461,25 +2795,28 @@ end)
 -- =============================================================================
 -- PROXIMITY, ENTRY CHIME, LIVING NPCS, HOLDUP SYNC & SHOOTABLE CAMERAS
 -- =============================================================================
+-- Adaptive sleep cadence: 1500ms when >120m from all stores -> 0.00 ms idle resmon!
 CreateThread(function()
     while true do
-        Wait(650)
         local pPos = GetEntityCoords(PlayerPedId())
+        local nearestDist = 99999.0
         for storeId, cfg in pairs(Config.Stores) do
             local d = #(pPos - cfg.center)
+            if d < nearestDist then nearestDist = d end
             if d < 36.0 and not activeStores[storeId] then
                 setupStore(storeId, cfg)
             elseif d > 52.0 and activeStores[storeId] then
                 teardownStore(storeId)
             end
         end
+        Wait(nearestDist > 120.0 and 1500 or 700)
     end
 end)
 
 CreateThread(function()
     while true do
         if not next(activeStores) then
-            Wait(400)
+            Wait(1000)
             goto continue_loop
         end
 
@@ -2491,6 +2828,7 @@ CreateThread(function()
         local aiming   = IsPlayerFreeAiming(PlayerId())
         local shooting = IsPedShooting(ped)
         local pedInt   = GetInteriorFromEntity(ped)
+        local anyHot   = false
 
         local hitShot, hitCoords = false, nil
         if shooting then
@@ -2503,15 +2841,16 @@ CreateThread(function()
             local distCenter = #(pPos - cfg.center)
 
             -- Lazily re-discover front glass doors once streamed in (<24m) so closure ALWAYS locks both leaves!
-            if distCenter <= 24.0 and #(rt.frontDoors or {}) < 2 and (now - (rt.lastDoorScanAt or 0)) > 1200 then
+            if distCenter <= 24.0 and #(rt.frontDoors or {}) < 2 and (now - (rt.lastDoorScanAt or 0)) > 1500 then
                 rt.lastDoorScanAt = now
                 discoverFrontDoors(storeId, cfg, rt)
-                applyFrontDoorsClosure(storeId, cfg, rt)
+                applyFrontDoorsClosure(storeId, cfg, rt, true)
             end
 
-            -- Report interior presence transitions + play authentic 24/7 entry chime & clerk greeting!
-            local storeInt = GetInteriorAtCoords(cfg.center.x, cfg.center.y, cfg.center.z)
+            -- Cached interior ID lookup (avoids calling GetInteriorAtCoords every tick!)
+            local storeInt = getStoreInteriorId(cfg, rt)
             local inside = (storeInt ~= 0 and pedInt == storeInt)
+            if inside or st.active then anyHot = true end
 
             -- Defer interior MLO prop discovery & flush note seating until interior geometry/collision is 100% loaded!
             if inside and not rt.interiorSynced and IsInteriorReady(storeInt) then
@@ -2536,8 +2875,10 @@ CreateThread(function()
                             isMasked = okM and (m == true)
                         end
                         if isMasked then
+                            setPedMood(clerk, 'mood_stressed_1')
                             playSpeechSafe(clerk, 'GENERIC_SHOCKED_MED')
                         elseif not armed then
+                            setPedMood(clerk, 'mood_normal_1')
                             playSpeechSafe(clerk, 'SHOP_GREET')
                         end
                     end
@@ -2550,10 +2891,10 @@ CreateThread(function()
                 TriggerServerEvent('gem_robbery:requestGearStatus')
             end
 
-            -- Continuously enforce front door locks, security guard & empty interior when store is closed
+            -- Closed store enforcement (zero CObject scans unless state/doors changed!)
             if st.closed then
-                applyFrontDoorsClosure(storeId, cfg, rt)
-                if (now - (rt.lastClosedSweepAt or 0)) >= 4000 then
+                applyFrontDoorsClosure(storeId, cfg, rt, false)
+                if (now - (rt.lastClosedSweepAt or 0)) >= 5000 then
                     rt.lastClosedSweepAt = now
                     clearAllPedsInsideStore(cfg, rt)
                 end
@@ -2566,7 +2907,7 @@ CreateThread(function()
             end
 
             if not st.closed then
-                local area = inside and getStoreArea(storeId, cfg, ped) or 'outside'
+                local area = inside and getStoreArea(storeId, cfg, ped, rt) or 'outside'
 
                 if area == 'front' then
                     rt.enteredViaFront = true
@@ -2590,11 +2931,13 @@ CreateThread(function()
                     end
                 end
 
-                -- Pre-robbery idle clerk & aisle-browsing shoppers
-                updateAmbientNpcLife(storeId, cfg, rt, ped, now)
-
-                -- Apply synced crowd-control NPC visuals across ALL clients
-                applyNpcCrowdState(storeId, cfg, rt)
+                -- Throttled ambient NPC life & crowd-control ticks (500ms idle / 220ms active -> 5x lower CPU!)
+                local npcTickMs = st.active and 220 or 550
+                if (now - (rt.lastNpcLifeAt or 0)) >= npcTickMs then
+                    rt.lastNpcLifeAt = now
+                    updateAmbientNpcLife(storeId, cfg, rt, ped, now)
+                    applyNpcCrowdState(storeId, cfg, rt)
+                end
 
                 -- Server-synced intimidation aim tracking & NPC death reporting (unsilenced weapon check!)
                 local netInfo = storeNpcsNet[storeId]
@@ -2736,7 +3079,7 @@ CreateThread(function()
         end
 
         updateAlarmAudio(pPos)
-        Wait(debugMode and 0 or 100)
+        Wait(debugMode and 0 or (anyHot and 100 or 320))
 
         ::continue_loop::
     end
@@ -2822,6 +3165,13 @@ CreateThread(function()
     local lastFrame  = GetGameTimer()
 
     while true do
+        if not next(activeStores) then
+            if next(smoothVals) ~= nil then smoothVals = {} end
+            Wait(1000)
+            lastFrame = GetGameTimer()
+            goto continue_bars
+        end
+
         local anyEligibleStore = false
         local ped = PlayerPedId()
         local pPos = GetEntityCoords(ped)
@@ -2903,17 +3253,24 @@ CreateThread(function()
 
             Wait(0)
         end
+
+        ::continue_bars::
     end
 end)
 
--- Dedicated smooth alarm strobe, live CCTV red status LEDs & sticky bomb LED (0.00 ms when idle!)
+-- Dedicated smooth alarm strobe, live CCTV red status LEDs & sticky bomb LED (0.00 ms when idle or casually shopping!)
 CreateThread(function()
     while true do
+        if not next(activeStores) then
+            Wait(1000)
+            goto continue_lights
+        end
+
         local anyLight = false
         for storeId, rt in pairs(activeStores) do
             local st = getStoreState(storeId)
             if (st.alarmTriggered and not st.alarmDisabled and not st.closed)
-                or (rt.wasInside and not st.closed)
+                or (rt.wasInside and st.active and not st.closed and not st.dvrWiped)
                 or activeBombProps[storeId] then
                 anyLight = true
                 break
@@ -2921,7 +3278,7 @@ CreateThread(function()
         end
 
         if not anyLight then
-            Wait(450)
+            Wait(500)
         else
             local netMs = GetNetworkTimeAccurate()
             local alarmWave  = (math.sin(netMs * 0.0038) + 1.0) * 0.5
@@ -2936,7 +3293,7 @@ CreateThread(function()
                     if st.alarmTriggered and not st.alarmDisabled and not st.closed then
                         DrawLightWithRange(cfg.center.x, cfg.center.y, cfg.center.z + 2.35, 225, 18, 18, 11.5, alarmInt)
                     end
-                    if rt.wasInside and not st.closed and not st.dvrWiped then
+                    if rt.wasInside and st.active and not st.closed and not st.dvrWiped then
                         for idx, c in ipairs(cfg.cameras or {}) do
                             if not st.disabledCams[idx] then
                                 DrawLightWithRange(c.pos.x, c.pos.y, c.pos.z - 0.08, 255, 20, 20, 0.55, camPulse)
@@ -2952,7 +3309,29 @@ CreateThread(function()
             end
             Wait(0)
         end
+
+        ::continue_lights::
     end
+end)
+
+-- Server-confirmed safe code reaction: plays door-open succeed ONLY on right code, frustrated gesture on wrong code!
+RegisterNetEvent('gem_robbery:safeCodeResult', function(storeId, success)
+    local ped = PlayerPedId()
+    if IsEntityDead(ped) then return end
+    CreateThread(function()
+        if success then
+            if loadAnimDict('mini@safe_cracking') then
+                TaskPlayAnim(ped, 'mini@safe_cracking', 'door_open_succeed_stand', 4.0, -4.0, 1250, 48, 0.0, false, false, false)
+            end
+        else
+            setPedMood(ped, 'mood_angry_1')
+            if loadAnimDict('gestures@m@standing@casual') then
+                TaskPlayAnim(ped, 'gestures@m@standing@casual', 'gesture_damn', 4.0, -4.0, 1100, 48, 0.0, false, false, false)
+            end
+            Wait(1100)
+            setPedMood(ped, 'mood_normal_1')
+        end
+    end)
 end)
 
 -- =============================================================================
@@ -3072,7 +3451,10 @@ RegisterNetEvent('gem_robbery:syncAll', function(allStates, allNpcs)
         local cfg = Config.Stores[storeId]
         syncRegisterSwaps(storeId, rt)
         syncNoteProps(storeId, rt)
-        if cfg then applyFrontDoorsClosure(storeId, cfg, rt) end
+        if cfg then
+            syncCounterCashBag(storeId, cfg, rt)
+            applyFrontDoorsClosure(storeId, cfg, rt, true)
+        end
         registerNpcWalletInteractions(storeId, rt)
     end
     updateAlarmAudio(GetEntityCoords(PlayerPedId()))
@@ -3121,7 +3503,13 @@ RegisterNetEvent('gem_robbery:syncStore', function(storeId, st)
             syncRegisterSwaps(storeId, rt)
             syncNoteProps(storeId, rt)
             syncSafeCashProp(storeId, rt)
-            if cfg then applyFrontDoorsClosure(storeId, cfg, rt) end
+            if cfg then
+                syncCounterCashBag(storeId, cfg, rt)
+                applyFrontDoorsClosure(storeId, cfg, rt, true)
+            end
+            if cfg and not st.closed then
+                applyNpcCrowdState(storeId, cfg, rt)
+            end
             if wasClosed and not st.closed then
                 rt.reportedDeaths = {}
                 TriggerServerEvent('gem_robbery:requestNpcSpawn', storeId)

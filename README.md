@@ -43,16 +43,20 @@ All 9 vanilla `v_shop_247` Supermarkets are generated from a single rigid-body M
    - Stores display a short-range green `24/7 Supermarket` map blip (sprite `52`).
    - Randomized diverse freemode clerks (`mp_m_freemode_01` / `mp_f_freemode_01`) wear the 24/7 retail uniform (`Config.ClerkUniform`); shoppers naturally browse store aisles.
    - Cash registers (`prop_till_01`) always show `[E] Empty Cash Register` even before a robbery begins; cracking a register, pulling a firearm inside, forcing the staff door, or sneaking into the back office starts the robbery.
-2. **Server-Synced Intimidation Bars:**
-   - Active robberies display an overhead NUI compliance bar above live, unrestrained clerks and shoppers for participating players.
+2. **Server-Synced Intimidation Bars, Personalities & Living AI:**
+   - Each clerk and shopper rolls an individual personality (`timid`, `nervous`, `stubborn`, `sneaky`, `brave` in `Config.NpcPersonalities`) that shapes their staggered reaction delay (`180–780ms`), nerve drain rate, and panic/phone/melee likelihood.
+   - NPCs use live facial expression rigs (`SetFacialIdleAnimOverride`), gun-barrel head tracking, and diegetic low-nerve telegraphing (fidgeting/cowering shift & nervous vocal cue below `35%` bar before hitting the panic button or pulling a phone).
+   - Active robberies display a native 3D-welded overhead compliance bar (`SetDrawOrigin` + `DrawRect`, zero NUI IPC lag) above live, unrestrained clerks and shoppers.
    - Aiming a weapon at an NPC (by any crew member) refills their bar, interrupts active 911 calls, and re-rolls a random drain window (`6–14s` clerk, `7–15s` shoppers).
+   - **Clerk Demand Empty Register (`mp_am_hold_up`):** Clerk fills a physical cash bag (`prop_poly_bag_01`) and drops it onto the counter as a co-op `[E] Grab Cash Bag` pickup — letting one player keep aiming while a partner snatches the bag (or grab it one-handed).
    - **Clerk bar drained:** if the store alarm is still active, chance to hit the **panic button** (alarm + cops). If the alarm panel was disabled, never sounds the alarm — rolls between cowering, pulling a phone (`6s` interruptible 911 call, cops only), or a rare melee weapon (`WEAPON_BAT`).
    - **Shopper bar drained:** plays a `6s` interruptible phone call -> calls police (does not trigger the store alarm).
-   - **Zip-tying** an NPC locks and removes their bar. **Killing** an NPC removes their bar; killing with an **unsilenced firearm** rolls `Config.UnsilencedKillAlertChance` to alert police.
-3. **Back Room (Alarm, CCTV DVR & Safe):**
+   - **Zip-tying** smoothly transitions the NPC to their knees (`random@arrests`) and removes their bar. **Killing** an NPC removes their bar; killing with an **unsilenced firearm** rolls `Config.UnsilencedKillAlertChance` to alert police.
+3. **Physical Action Props & Back Room (Alarm, CCTV DVR & Safe):**
+   - Every action uses smooth approach/turning (no heading snaps) and physical handheld props: cash bundles (`prop_anim_cash_pile_01` / `02`) while scooping registers/safes, instant drawer pop (`prop_till_01_dam`), hacking phone (`prop_npc_phone_02`) on alarm/DVR, waist-level note inspection (`prop_amanda_note_01`), and handheld C4 (`prop_bomb_01_s`) while planting on the safe.
    - **Alarm Panel:** Located beside the back-room side of the staff door (`v_res_tre_alarmbox` / `toV3(1.42, 4.94, 0.59)`). Bypassing via skill check silences the store.
    - **CCTV:** Ceiling cameras record evidence to `gem_police` once robbery starts (shootable to disable; local footage wipeable at the back-office green monitor rack).
-   - **Safe:** Static MLO safe is hidden (`CreateModelHide`) and upgraded locally to an animated `p_v_43_safe_s`. Players unlock it with the 4-digit code (found on flush counter/office clue notes or demanded from the clerk at gunpoint) or breach it with a `sticky_bomb`, wait ~2s for the door swing, then `[E] Grab Cash`.
+   - **Safe:** Static MLO safe is hidden (`CreateModelHide`) and upgraded locally to an animated `p_v_43_safe_s`. Players enter the 4-digit code (found on flush counter/office clue notes or demanded from the clerk at gunpoint) — playing the door-open succeed reaction only after server confirmation — or breach with a `sticky_bomb`, wait ~2s for the door swing, then `[E] Grab Cash`.
 4. **Post-Robbery Closure & SQL Lockdown:**
    - `Config.ClosureDelaySec` (`60s`) after all robbers leave the interior, the store locks down for a random IRL duration between `Config.StoreLockMinSec` (**2 hours**) and `Config.StoreLockMaxSec` (**4 hours**), stored in MySQL (`gem_robbery_locks`) so lockdowns persist across server restarts.
    - On closure: all peds inside the interior are deleted, front & staff doors are repaired and locked shut, damaged tills reset, an immortal immovable security guard (`Config.ClosedGuard`) is posted outside the entrance, GI displays `"Store closed due to an incident"`, and the map blip turns muted grey (`24/7 Supermarket (Closed)`).

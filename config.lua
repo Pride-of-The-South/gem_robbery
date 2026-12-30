@@ -74,13 +74,24 @@ Config.NoteModels = {
     `prop_cs_documents_01`,
 }
 
--- Server-synced NPC intimidation bar & crowd-control tuning
+-- Server-synced NPC intimidation bar, personalities & crowd-control tuning
 Config.BarRefillRate             = 0.45 -- Per second refill while any crew member aims at the NPC
 Config.BarWarningShotBoost       = 0.35 -- Instant intimidation boost on nearby warning shot
 Config.ClerkDrainMinSec          = 6    -- Random min seconds for clerk bar to drain when looked away
 Config.ClerkDrainMaxSec          = 14   -- Random max seconds for clerk bar to drain when looked away
 Config.ShopperDrainMinSec        = 7    -- Random min seconds for shopper bar to drain when looked away
 Config.ShopperDrainMaxSec        = 15   -- Random max seconds for shopper bar to drain when looked away
+Config.NerveTelegraphThreshold   = 0.35 -- Below 35% bar, NPC visibly fidgets / glances around before acting
+
+-- Individual NPC personality traits rolled server-side per store reset:
+-- shapes reaction delay, nerve drain speed, and panic/phone/melee tendencies!
+Config.NpcPersonalities = {
+    timid    = { drainMult = 1.35, reactionMin = 180, reactionMax = 380, meleeMult = 0.0,  phoneMult = 0.55 },
+    nervous  = { drainMult = 1.00, reactionMin = 240, reactionMax = 520, meleeMult = 0.40, phoneMult = 1.00 },
+    stubborn = { drainMult = 0.85, reactionMin = 420, reactionMax = 780, meleeMult = 1.40, phoneMult = 0.90 },
+    sneaky   = { drainMult = 0.78, reactionMin = 260, reactionMax = 560, meleeMult = 0.30, phoneMult = 1.45 },
+    brave    = { drainMult = 0.72, reactionMin = 300, reactionMax = 620, meleeMult = 2.20, phoneMult = 0.80 },
+}
 
 -- Shopkeeper drained-bar outcomes:
 -- • If store alarm is STILL ACTIVE -> chance to hit panic button (otherwise falls through below)
