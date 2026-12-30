@@ -229,6 +229,36 @@ local SHOPPER_IDLE_SCENARIOS = {
     'WORLD_HUMAN_STAND_IMPATIENT',
 }
 
+local function loadModel(mdl)
+    if not mdl or not IsModelInCdimage(mdl) then return false end
+    RequestModel(mdl)
+    local cap = GetGameTimer() + 5000
+    while not HasModelLoaded(mdl) and GetGameTimer() < cap do
+        Wait(10)
+    end
+    return HasModelLoaded(mdl)
+end
+
+local function pickAvailableNoteModel()
+    local list = Config.NoteModels or { `prop_amanda_note_01`, `prop_cs_documents_01` }
+    for i = 1, #list do
+        local mdl = list[i]
+        if IsModelInCdimage(mdl) then
+            return mdl
+        end
+    end
+    return `prop_cs_documents_01`
+end
+
+local function loadAnimDict(dict)
+    RequestAnimDict(dict)
+    local cap = GetGameTimer() + 2500
+    while not HasAnimDictLoaded(dict) and GetGameTimer() < cap do
+        Wait(10)
+    end
+    return HasAnimDictLoaded(dict)
+end
+
 local function setPedMood(ped, mood)
     if ped and ped ~= 0 and DoesEntityExist(ped) and not IsEntityDead(ped) then
         pcall(SetFacialIdleAnimOverride, ped, mood or 'mood_normal_1', 0)
@@ -312,36 +342,6 @@ local function getStoreState(storeId)
         storesState[storeId].npcPersonalities = {}
     end
     return storesState[storeId]
-end
-
-local function loadModel(mdl)
-    if not mdl or not IsModelInCdimage(mdl) then return false end
-    RequestModel(mdl)
-    local cap = GetGameTimer() + 5000
-    while not HasModelLoaded(mdl) and GetGameTimer() < cap do
-        Wait(10)
-    end
-    return HasModelLoaded(mdl)
-end
-
-local function pickAvailableNoteModel()
-    local list = Config.NoteModels or { `prop_amanda_note_01`, `prop_cs_documents_01` }
-    for i = 1, #list do
-        local mdl = list[i]
-        if IsModelInCdimage(mdl) then
-            return mdl
-        end
-    end
-    return `prop_cs_documents_01`
-end
-
-local function loadAnimDict(dict)
-    RequestAnimDict(dict)
-    local cap = GetGameTimer() + 2500
-    while not HasAnimDictLoaded(dict) and GetGameTimer() < cap do
-        Wait(10)
-    end
-    return HasAnimDictLoaded(dict)
 end
 
 local function findNearestObjectOfModel(origin, radius, modelHashes)
@@ -886,6 +886,8 @@ local function playSafeOpenFx(storeId, safePos)
     end
 end
 
+local runAnimatedAction
+
 -- Physical clerk cash bag seated flush on the counter with co-op-friendly [E] Grab Cash Bag prompt!
 -- Player 1 can keep their gun on the clerk while Player 2 snatches the bag (or Player 1 grabs it 1-handed).
 local function syncCounterCashBag(storeId, cfg, rt)
@@ -959,6 +961,11 @@ local function syncCounterCashBag(storeId, cfg, rt)
                             SetEntityVisible(bagObj, false, false)
                         end
                     end,
+                    onCancel   = function()
+                        if DoesEntityExist(bagObj) then
+                            SetEntityVisible(bagObj, true, false)
+                        end
+                    end,
                     onComplete = function()
                         TriggerServerEvent('gem_robbery:grabCounterBag', storeId)
                         PlaySoundFrontend(-1, 'PICK_UP', 'HUD_FRONTEND_DEFAULT_SOUNDSET', true)
@@ -1006,7 +1013,7 @@ local function alignPedToTill(tillObj)
     smoothFaceCoord(ped, tillPos, 380)
 end
 
-local function runAnimatedAction(opts)
+runAnimatedAction = function(opts)
     if isBusy then return end
     isBusy = true
     CreateThread(function()
