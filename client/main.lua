@@ -1271,16 +1271,15 @@ end
 local function clearAllPedsInsideStore(cfg, rt)
     if not cfg then return end
     local storeInt = GetInteriorAtCoords(cfg.center.x, cfg.center.y, cfg.center.z)
-    ClearAreaOfPeds(cfg.center.x, cfg.center.y, cfg.center.z, 12.0, 1)
+    if storeInt == 0 then return end
 
     local guardPed = rt and rt.closedGuardPed or 0
     local peds = GetGamePool('CPed')
     for i = 1, #peds do
         local p = peds[i]
-        if p ~= guardPed and DoesEntityExist(p) and not IsPedAPlayer(p) then
-            local inStore = (storeInt ~= 0 and GetInteriorFromEntity(p) == storeInt)
-                or (#(GetEntityCoords(p) - cfg.center) <= 9.5)
-            if inStore then
+        if p ~= guardPed and DoesEntityExist(p) and not IsPedAPlayer(p) and not IsPedInAnyVehicle(p, false) then
+            -- Strictly check the ped is INSIDE this store's MLO interior (never touch sidewalk/parking lot or mission peds like Nelson!)
+            if GetInteriorFromEntity(p) == storeInt and #(GetEntityCoords(p) - cfg.center) <= 9.0 then
                 if NetworkGetEntityIsNetworked(p) and not NetworkHasControlOfEntity(p) then
                     NetworkRequestControlOfEntity(p)
                 end
