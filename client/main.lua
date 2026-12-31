@@ -1279,7 +1279,9 @@ local function clearAllPedsInsideStore(cfg, rt)
         local p = peds[i]
         if p ~= guardPed and DoesEntityExist(p) and not IsPedAPlayer(p) and not IsPedInAnyVehicle(p, false) then
             -- Strictly check the ped is INSIDE this store's MLO interior (never touch sidewalk/parking lot or mission peds like Nelson!)
-            if GetInteriorFromEntity(p) == storeInt and #(GetEntityCoords(p) - cfg.center) <= 9.0 then
+            local isExternalMissionPed = (GetResourceState('gem_missions') == 'started')
+                and (select(2, pcall(function() return exports.gem_missions:IsMissionPed(p) end)) == true)
+            if not isExternalMissionPed and GetInteriorFromEntity(p) == storeInt and #(GetEntityCoords(p) - cfg.center) <= 9.0 then
                 if NetworkGetEntityIsNetworked(p) and not NetworkHasControlOfEntity(p) then
                     NetworkRequestControlOfEntity(p)
                 end
